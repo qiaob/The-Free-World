@@ -1,0 +1,10 @@
+# 密钥和存档不能进镜像
+.env
+.env.*
+saves
+node_modules
+.git
+test
+docs
+*.log
+.DS_Store

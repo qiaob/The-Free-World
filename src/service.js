@@ -29,7 +29,10 @@ export class GameService {
   #save() {
     if (!this.savePath) return;
     fs.mkdirSync(path.dirname(this.savePath), { recursive: true });
-    fs.writeFileSync(this.savePath, JSON.stringify(this.state));
+    // 先写临时文件再改名：进程被强杀时，旧存档要么完整保留，要么被新存档完整替换
+    const tmp = `${this.savePath}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.state));
+    fs.renameSync(tmp, this.savePath);
   }
 
   // 串行化：上一个操作结束后才执行下一个

@@ -84,6 +84,8 @@ AI_PROVIDER=claude npm start
 | `STT_PARTIAL` | 不设置 | 设为 `1`：服务器识别时说话过程中每秒识别一次，边说边出字幕（识别服务的调用次数会变多） |
 | `MOCK_FIRST_MS` / `MOCK_CHUNK_MS` | `350` / `45` | 离线规则 NPC 模拟的「想一下」和吐字间隔（毫秒），用来体验流式效果 |
 
+也可以把这些变量写进 `.env`（从 `.env.example` 复制），用 `node --env-file=.env server.js` 启动（Node 20.6+）。
+
 ### 语音识别怎么选
 
 | | 浏览器识别（默认） | 服务器识别 |
@@ -99,6 +101,47 @@ AI_PROVIDER=claude npm start
 ```bash
 npm test           # 运行测试
 ```
+
+## 部署
+
+### Docker
+
+```bash
+cp .env.example .env            # 填 ANTHROPIC_API_KEY 等，全部可选项都在里面
+docker compose up -d --build    # 打开 http://localhost:3000
+```
+
+存档在 `saves` 卷里（容器内 `/data/save.json`），重建容器不会丢。不用 compose 时：
+
+```bash
+docker build -t the-free-world .
+docker run -d --restart unless-stopped -p 127.0.0.1:3000:3000 -v shop-saves:/data --env-file .env the-free-world
+```
+
+Docker Hub 或 npm 拉不下来时，在 `.env` 里把 `NODE_IMAGE` 换成可用的镜像源（例如 `mirror.gcr.io/library/node:22-alpine`），把 `NPM_REGISTRY` 换成 `https://registry.npmmirror.com` 之类的源。
+`.env` 不会提交到 git，也不会打进镜像。
+
+### 对外提供服务前要知道的
+
+1. **必须用 HTTPS**：浏览器只在 `https` 或 `localhost` 下开放麦克风。compose 默认只监听本机 `127.0.0.1:3000`，在前面放一个 HTTPS 反向代理，例如 [Caddy](https://caddyserver.com/)（自动申请证书）：
+
+   ```
+   shop.example.com {
+   	basic_auth {
+   		player <caddy hash-password 生成的密文>
+   	}
+   	reverse_proxy 127.0.0.1:3000 {
+   		flush_interval -1
+   	}
+   }
+   ```
+
+   `flush_interval -1` 让流式台词立刻发给浏览器，否则会变成整段一起出现。（Caddy 2.8 之前 `basic_auth` 写作 `basicauth`。）用 Nginx 时，服务端发出的 `X-Accel-Buffering: no` 会让它不缓冲这个接口。服务器防火墙只开放 80 / 443，不要开放 3000。
+2. **加密码**：游戏没有登录，能打开网址的人都在用你的 Claude 额度。上面的 `basic_auth` 就是一层最简单的密码。
+3. **所有人共用一家店**：服务端只有一局游戏、一个存档。现在适合自己玩或演示，不适合公开给很多人同时玩。
+4. **地区**：Claude API 只在官方支持的国家和地区可用，服务器要放在支持的地区。Chrome 自带的语音识别依赖 Google 的服务，在中国大陆通常用不了，这时用服务器识别（`STT_BASE_URL`；容器里访问宿主机上的识别服务用 `http://host.docker.internal:端口/v1`）。
+
+部署完用 Chrome 打开，开始一次深度沟通说一句话：顾客的回复应该逐字出现，第一句边出边读。
 
 ## 怎么玩
 
@@ -124,6 +167,7 @@ npm test           # 运行测试
 
 ```
 server.js               HTTP 服务（静态页面 + JSON API，无框架）
+Dockerfile, compose.yaml 容器部署（.env.example 列出全部环境变量）
 src/
   engine/               确定性引擎（同步纯逻辑，可单测、可模拟）
     game.js             状态机、进货、客流、快捷选项、深度沟通、日结

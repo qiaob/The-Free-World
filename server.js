@@ -176,3 +176,12 @@ server.listen(PORT, () => {
   console.log(`   对话引擎：${provider.label}${provider.name === "mock" ? "（设置 ANTHROPIC_API_KEY 或 AI_PROVIDER=claude 以启用 Claude）" : ""}`);
   console.log(`   语音识别：${stt ? `服务端 ${stt.label}` : "浏览器内置（设置 STT_BASE_URL 以启用服务端识别）"}`);
 });
+
+// 在容器里 node 是 1 号进程，不处理 SIGTERM 的话 docker stop 要等 10 秒后强杀。
+// 存档是同步写入的，信号处理只会在两次操作之间执行，所以直接退出不会留下写了一半的存档。
+for (const signal of ["SIGTERM", "SIGINT"]) {
+  process.on(signal, () => {
+    console.log(`收到 ${signal}，打烊退出`);
+    process.exit(0);
+  });
+}

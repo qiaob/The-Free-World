@@ -1,0 +1,24 @@
+# docker compose up -d --build    → http://localhost:3000
+# 先 cp .env.example .env 并按需填写（至少 ANTHROPIC_API_KEY，否则使用离线规则 NPC）。
+services:
+  shop:
+    build:
+      context: .
+      args:
+        # 可在 .env 里改成国内镜像源
+        NODE_IMAGE: ${NODE_IMAGE:-node:22-alpine}
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org/}
+    image: the-free-world
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # 只监听本机：游戏没有登录，对外请经过带 HTTPS 和密码的反向代理
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - saves:/data
+    extra_hosts:
+      # Linux 上也能用 host.docker.internal 访问宿主机的服务（例如自建的语音识别）
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  saves:
