@@ -162,6 +162,8 @@ function updateCamera() {
 async function handleCustomer(prev, newLogs) {
   const nextUid = view.customer?.uid ?? null;
   if (nextUid === customerUid) return;
+  // 换顾客：免按键时麦克风还在空听（你没在说话）就先停下，新顾客进门要先开口
+  if (mic.auto && mic.state === "listening" && !mic.speaking && !mic.text) voice.cancel();
 
   if (customerChar) {
     const leaveLog = newLogs.find((l) => l.kind === "leave" || l.kind === "sale");
@@ -231,7 +233,8 @@ async function sayOpening(uid, pending, { quiet = false } = {}) {
     if (openingBubble === bubble) openingBubble = null;
     if (thought) thought.el.style.visibility = "";
   }, Math.max(3800, text.length * 220));
-  // 你已经在说话 / 有句话等着发：只显示不朗读，免得麦克风把顾客的声音也录进去
+  // 免按键空听着（你没在说话）：先停下听 Ta 说；你正在说话 / 有句话等着发：只显示不朗读，免得麦克风把顾客的声音也录进去
+  if (mic.auto && mic.state === "listening" && !mic.speaking && !mic.text) voice.cancel();
   if (mic.state === "idle" && !pendingSend) voiceLine(text);
   scheduleArm(tts.enabled ? 350 : 1500);
 }
@@ -431,6 +434,8 @@ function renderDialog() {
   const actions = $("dialog-actions");
   const keepInput = $("say-input")?.value ?? "";
   const hadFocus = document.activeElement?.id === "say-input";
+  // 顾客刚进门（还没深聊）：对白框压扁成一行按钮，别挡住柜台前的顾客
+  $("dialog").classList.toggle("compact", v.phase === "open" && !arriving && Boolean(v.customer) && !v.talk);
 
   if (v.phase === "morning") {
     plate.innerHTML = "☀️ 清晨";
@@ -467,7 +472,7 @@ function renderDialog() {
     plate.innerHTML = customerPlate(c);
     const prevLines = narration.length ? `<div class="hint">${narration.map(esc).join("<br>")}</div>` : "";
     const said = openingSaid === c.uid && c.opening ? `<div class="opening-line">「${esc(c.opening)}」</div>` : "";
-    setText(`${prevLines}${said}你注意到 Ta：<div class="tags">${c.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>`);
+    setText(`${prevLines}${said}<div class="noticed">你注意到 Ta：${c.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>`);
     const verb = said ? "回话" : "开口";
     const talkSub = handsFreeActive() ? `或者直接${verb}` : `或直接按住 🎙️ ${verb}`;
     actions.innerHTML =
@@ -902,7 +907,7 @@ function voiceContext() {
   const t = v.talk;
   if (!t) {
     if (!canTalk(v)) return { ok: true, hint: "说「标准接待」或「抹零」" };
-    return { ok: true, hint: handsFreeActive() ? `直接回话，和 ${v.customer.name} 聊` : `按住说话，直接和 ${v.customer.name} 聊` };
+    return { ok: true, hint: handsFreeActive() ? "直接回话就行" : "按住说话，和 Ta 聊" };
   }
   if (t.ended) return { ok: true, hint: v.queueLeft > 0 ? "说「下一位」" : "说「送客」" };
   if (t.lastCall) return { ok: true, hint: "说「成交」或「送客」" };

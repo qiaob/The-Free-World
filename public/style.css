@@ -79,6 +79,19 @@ button { font: inherit; }
 @media (min-width: 721px) { .dialog { padding-right: 150px; } }
 .dialog-text { font-size: 18px; line-height: 1.65; min-height: 30px; }
 .dialog-text .opening-line { margin-bottom: 4px; } /* 顾客进门说的第一句 */
+/* 「你注意到 Ta」和标签并成一行（各种屏宽都一样）：头顶的想法气泡里也有这些标签 */
+.dialog-text .noticed { font-size: 14px; color: var(--muted); }
+.dialog-text .noticed .tag { font-size: 13px; padding: 1px 8px; margin: 2px 4px 2px 0; }
+/* 顾客刚进门：对白框压扁（标签并进一行、四个按钮排一行），别挡住柜台前的顾客 */
+@media (min-width: 721px) {
+  /* 最低高度要放得下右侧的麦克风（顾客没开口、只有一行字时也不让它冒出框外） */
+  .dialog.compact { padding-top: 22px; padding-bottom: 12px; min-height: 170px; }
+  .dialog.compact .dialog-text { line-height: 1.5; }
+  .dialog.compact .dialog-actions { flex-wrap: nowrap; gap: 8px; margin-top: 10px; }
+  .dialog.compact .choice { flex: 1 1 0; min-width: 0; padding: 6px 10px; font-size: 15px; }
+  .dialog.compact .choice small { font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .dialog.compact .mic-hint { min-height: 1.35em; }
+}
 
 /* ———————— 语音输入 ———————— */
 .mic-dock {
@@ -143,7 +156,6 @@ button { font: inherit; }
 @keyframes send-countdown { from { transform: scaleX(1); } to { transform: scaleX(0); } }
 .speech.listening { border-style: dashed; color: #8f2a1f; }
 .dialog-text .hint { color: var(--muted); font-size: 14px; }
-.dialog-text .tags { margin-top: 6px; }
 .dialog-text .news { margin: 4px 0 0; padding-left: 20px; font-size: 15px; }
 .dialog-text .news li { margin: 2px 0; }
 .dialog-text .cursor { display: inline-block; width: 8px; animation: blink 1s steps(1) infinite; }
