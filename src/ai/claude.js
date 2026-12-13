@@ -5,7 +5,8 @@
 //   - （Phase 3）日结 AI 导演：强推理模型 → claude-opus-5-5
 // 都可以用环境变量覆盖。
 //
-// 两种调用方式：
+// 三种调用方式：
+//   opening        顾客进门时的一句开场白（纯文本，只是台词，不影响数值）
 //   npcTurn        一次性返回（调试版界面、非流式接口）
 //   npcTurnStream  流式：reply_text 是 Schema 的第一个字段，边生成边把台词推给前端，
 //                  前端边显示边朗读；整段 JSON 生成完后再走 Zod 校验 + 规则引擎
@@ -13,7 +14,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { NpcTurnSchema } from "./schema.js";
-import { SYSTEM_PROMPT, buildContextPrompt, buildUserMessage } from "./prompt.js";
+import { SYSTEM_PROMPT, OPENING_PROMPT, OPENING_USER_MESSAGE, buildContextPrompt, buildOpeningContext, buildUserMessage } from "./prompt.js";
 import { createFieldExtractor } from "./stream-json.js";
 
 export class AiUnavailableError extends Error {
@@ -37,6 +38,16 @@ function mapError(error) {
     return new AiUnavailableError(`Claude 服务异常（${error.status}）`, error);
   }
   return new AiUnavailableError("Claude 输出无法解析", error);
+}
+
+/** 模型偶尔会加引号、前缀或多写几行：只留第一行的台词本身 */
+export function cleanOpening(text) {
+  const line = String(text ?? "").split("\n").map((s) => s.trim()).find(Boolean) ?? "";
+  return line
+    .replace(/^(顾客|我|你)[：:]\s*/, "")
+    .replace(/^[「“"']+|[」”"']+$/g, "")
+    .trim()
+    .slice(0, 80);
 }
 
 function checkResponse(response) {
@@ -74,6 +85,33 @@ export function createClaudeProvider({
     name: "claude",
     label: `Claude（${model}）`,
     streaming: true,
+
+    /** 顾客进门的开场白。走进门的动画会盖住这点等待；超时或出错由调用方换成固定句式 */
+    async opening(ctx, { timeoutMs: openingTimeoutMs = 8_000 } = {}) {
+      let response;
+      try {
+        response = await client.messages.create(
+          {
+            model,
+            max_tokens: 1024, // 一句话；留点余量给自适应思考
+            ...(thinking === "off" ? { thinking: { type: "disabled" } } : {}),
+            system: [
+              { type: "text", text: OPENING_PROMPT },
+              { type: "text", text: buildOpeningContext(ctx) },
+            ],
+            messages: [{ role: "user", content: OPENING_USER_MESSAGE }],
+            output_config: { effort },
+          },
+          { timeout: openingTimeoutMs, maxRetries: 0 },
+        );
+      } catch (error) {
+        throw mapError(error);
+      }
+      if (response.stop_reason === "refusal") throw new AiUnavailableError("Claude 拒绝了开场白");
+      const text = cleanOpening(response.content.filter((b) => b.type === "text").map((b) => b.text).join(""));
+      if (!text) throw new AiUnavailableError("Claude 没有给出开场白");
+      return text;
+    },
 
     async npcTurn(ctx) {
       let response;

@@ -78,6 +78,7 @@ button { font: inherit; }
 .nameplate .emo { font-size: 18px; }
 @media (min-width: 721px) { .dialog { padding-right: 150px; } }
 .dialog-text { font-size: 18px; line-height: 1.65; min-height: 30px; }
+.dialog-text .opening-line { margin-bottom: 4px; } /* 顾客进门说的第一句 */
 
 /* ———————— 语音输入 ———————— */
 .mic-dock {

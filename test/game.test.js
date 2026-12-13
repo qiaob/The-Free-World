@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as g from "../src/engine/game.js";
 import { GameService } from "../src/service.js";
-import { mockProvider } from "../src/ai/mock.js";
+import { mockProvider, mockOpening } from "../src/ai/mock.js";
 import { ITEMS } from "../src/data/items.js";
+import { cleanOpening } from "../src/ai/claude.js";
 
 test("同一个种子生成同样的一天（确定性）", () => {
   const a = g.createGame(7);
@@ -169,4 +170,83 @@ test("深度沟通不限次数：一天里可以和每位客人都深聊", () =>
   }
   assert.equal(s.today.deepTalks, total);
   assert.equal(g.publicView(s).energy, null);
+});
+
+test("顾客进门先开口：开场白存进视图，深聊从这句接着聊", async () => {
+  const svc = serviceAtCustomer(21);
+  const c = svc.state.current;
+  const { uid, text } = await svc.opening(c.uid);
+  assert.equal(uid, c.uid);
+  const want = ITEMS[c.hidden.core[0].itemId].name;
+  assert.ok(text.includes(want), `开场白要说出核心需求：${text}`);
+  assert.equal(svc.view().customer.opening, text);
+  // 只说要什么：视图里仍然没有痛点和预算
+  const json = JSON.stringify(svc.view());
+  assert.ok(!json.includes("budget") && !json.includes(c.hidden.pain));
+  // 再要一次还是同一句（不会重新生成）
+  assert.equal((await svc.opening(c.uid)).text, text);
+
+  await svc.startTalk();
+  assert.deepEqual(svc.state.talk.transcript[0], { speaker: "npc", text, emotion: "neutral", opening: true });
+  await svc.say("您好，泡面在这边");
+  const t = svc.state.talk.transcript;
+  assert.deepEqual(t.map((x) => x.speaker), ["npc", "player", "npc"]);
+  // 深聊开始后不再接受开场白
+  assert.equal((await svc.opening(c.uid)).text, null);
+});
+
+test("开场白：顾客已经换了不写入；AI 出错换成固定句式", async () => {
+  const svc = serviceAtCustomer(22);
+  const c = svc.state.current;
+  assert.equal((await svc.opening(c.uid + 1)).text, null);
+  assert.equal(svc.state.current.opening, undefined);
+
+  const failing = { ...mockProvider, opening: async () => { throw new Error("boom"); } };
+  const svc2 = new GameService({ provider: failing });
+  svc2.state = svc.state;
+  const { text } = await svc2.opening(c.uid);
+  assert.ok(text.includes(ITEMS[c.hidden.core[0].itemId].name));
+});
+
+test("开场白清理：去掉引号、前缀和多余的行", () => {
+  assert.equal(cleanOpening("「老板，来一桶泡面。」"), "老板，来一桶泡面。");
+  assert.equal(cleanOpening("顾客：老板，来瓶水\n（擦汗）"), "老板，来瓶水");
+  assert.equal(cleanOpening("\n  \n"), "");
+});
+
+test("开场白说漏痛点关键词：换成固定句式", async () => {
+  const svc = serviceAtCustomer(23);
+  const c = svc.state.current;
+  const leaky = { ...mockProvider, opening: async () => `老板，我${c.hidden.painKeywords[0]}得不行，随便拿点` };
+  const svc2 = new GameService({ provider: leaky });
+  svc2.state = svc.state;
+  const { text } = await svc2.opening(c.uid);
+  assert.equal(text, mockOpening(g.buildNpcContext(svc.state)));
+});
+
+test("开场白的提示词里没有痛点、处境和预算", async () => {
+  const { buildOpeningContext } = await import("../src/ai/prompt.js");
+  const svc = serviceAtCustomer(24);
+  const ctx = g.buildNpcContext(svc.state);
+  const prompt = buildOpeningContext(ctx);
+  assert.ok(!prompt.includes(ctx.hidden.pain));
+  assert.ok(!prompt.includes("¥") && !prompt.includes("痛点"));
+  assert.ok(prompt.includes(ctx.hidden.core[0].name));
+  if (ctx.npc.situation) assert.ok(!prompt.includes(ctx.npc.situation));
+});
+
+test("开场白：生成期间重新开始了游戏，不会写到新一局的同号顾客身上", async () => {
+  let release;
+  const slow = { ...mockProvider, opening: (ctx) => new Promise((r) => { release = () => r(mockOpening(ctx)); }) };
+  const svc = new GameService({ provider: slow });
+  svc.state = g.createGame(25);
+  g.openShop(svc.state);
+  const uid = svc.state.current.uid;
+  const job = svc.opening(uid);
+  await svc.newGame(25);
+  g.openShop(svc.state);
+  assert.equal(svc.state.current.uid, uid); // 同一个种子：新一局的第一位顾客编号一样
+  release();
+  assert.equal((await job).text, null);
+  assert.equal(svc.state.current.opening, undefined);
 });

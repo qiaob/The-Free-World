@@ -14,6 +14,7 @@ export class GameService {
     this.savePath = savePath;
     this.state = this.#load() ?? engine.createGame();
     this.chain = Promise.resolve();
+    this.openings = new Map(); // uid → { game, job }：正在生成的开场白
   }
 
   #load() {
@@ -72,6 +73,49 @@ export class GameService {
   dismiss() { return this.#sync((s) => engine.dismissCustomer(s)); }
   close() { return this.#sync((s) => engine.closeShop(s)); }
   nextDay() { return this.#sync((s) => engine.nextDay(s)); }
+
+  /**
+   * 顾客进门的开场白：返回 { uid, text }。已经有了直接返回；没有就请 AI 说一句（失败换成离线句式）。
+   * 生成不进串行队列，不挡住其他操作；生成好了再排队写回存档。
+   * 顾客已经换了、或者已经开始深聊，text 为 null（这句话不会再说出口）。
+   */
+  opening(uid) {
+    const game = this.state; // 重新开始后 uid 会从头编号：用这局游戏本身区分
+    const c = game.current;
+    if (!c || c.uid !== uid || game.talk) return Promise.resolve({ uid, text: null });
+    if (c.opening) return Promise.resolve({ uid, text: c.opening });
+    const pending = this.openings.get(uid);
+    if (pending?.game === game) return pending.job;
+    const job = this.#generateOpening(engine.buildNpcContext(game))
+      .then((text) =>
+        this.#run(() => {
+          if (this.state !== game) return { uid, text: null };
+          if (engine.setOpening(game, uid, text)) this.#save();
+          const cur = game.current;
+          return { uid, text: cur?.uid === uid && !game.talk ? cur.opening ?? null : null };
+        }),
+      )
+      .finally(() => {
+        if (this.openings.get(uid)?.job === job) this.openings.delete(uid);
+      });
+    this.openings.set(uid, { game, job });
+    return job;
+  }
+
+  async #generateOpening(ctx) {
+    try {
+      if (this.provider.opening) {
+        const text = await this.provider.opening(ctx);
+        // 兜底：痛点要靠老板自己问出来，开场白里带了痛点关键词就换成固定句式
+        const leak = ctx.hidden.painKeywords.find((k) => text.includes(k));
+        if (!leak) return text;
+        console.warn(`[ai] opening mentions pain keyword「${leak}」, using template`);
+      }
+    } catch (error) {
+      console.warn("[ai] opening fallback to mock:", error.message, error.cause?.message ?? "");
+    }
+    return this.fallback.opening(ctx);
+  }
 
   /**
    * 流式版本的一轮深度沟通。emit(event) 会依次收到：

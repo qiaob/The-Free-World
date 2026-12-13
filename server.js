@@ -35,6 +35,7 @@ const routes = {
   "POST /api/price": (b) => game.setPrice(b.itemId, b.price),
   "POST /api/open": () => game.open(),
   "POST /api/quick": (b) => game.quick(b.option),
+  "POST /api/opening": (b) => game.opening(Number(b.uid)),
   "POST /api/talk/start": () => game.startTalk(),
   "POST /api/talk/say": (b) => game.say(b.text),
   "POST /api/talk/accept": () => game.accept(),

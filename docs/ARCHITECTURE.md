@@ -111,7 +111,7 @@ say-stream 的 delta ──▶ 字幕逐字显示 ──▶ SentenceSplitter 切
 
 实现要点（`public/js/voice.js`、`public/js/main.js`）：
 
-- **免按键（默认）与按住两种方式**：免按键只在深度沟通开始后生效（开启深聊要消耗精力，不能被环境噪声触发）。顾客说完话、成交后、弹窗关闭后，麦克风自动重新打开，这时说「成交」「下一位」等口令也能识别；免按键时听到的其他话直接忽略；`Esc` 或 🎧 按钮关闭免按键。按住方式下，按住超过 350ms 松手即发送；轻点进入免按住模式，再点一下发送；`Esc` 取消。麦克风按钮放在对白框的固定位置，对白重绘时不会打断正在按住的手势。
+- **免按键（默认）与按住两种方式**：免按键从顾客进门说完开场白开始生效（直接回话就进入深度沟通），深度沟通中一直开着。顾客说完话、成交后、弹窗关闭后，麦克风自动重新打开，这时说「成交」「下一位」等口令也能识别；对话结束后，顾客的最后一句读完、停 1.5 秒，Ta 会自己离开、下一位进门；免按键时听到的其他话直接忽略；`Esc` 或 🎧 按钮关闭免按键。按住方式下，按住超过 350ms 松手即发送；轻点进入免按住模式，再点一下发送；`Esc` 取消。麦克风按钮放在对白框的固定位置，对白重绘时不会打断正在按住的手势。
 - **出错自动退回按住模式**：免按键时连续两次识别出错（没有麦克风、网络断开等），自动关掉免按键，避免反复弹错误。
 - **⚡ 首字延迟**：`done` 事件里的 `timing.firstTextMs`，即服务端从收到这句话到模型生成出第一个台词字的时间（不含语音识别和网络），显示在玩家那句话的右下角。
 - **麦克风预热**：点「深度沟通」时就打开麦克风；一次说完后流保留 30 秒，连续对话时按下即录。实测在 3D 页面负载高时 `getUserMedia` 可能要 1~2 秒，不预热会吞掉开头的话。
@@ -167,6 +167,8 @@ say-stream 的 delta ──▶ 字幕逐字显示 ──▶ SentenceSplitter 切
 | system[1] | 顾客卡：人设 / 今日状态 / 好感 / 最近 3 条记忆 / **隐藏需求、预算、心理价位** / 货架表 | 每位顾客 |
 | user | 之前的对话 + 当前轮数和耐心 + `<player_said>老板最新一句</player_said>` | 每轮 |
 
+**开场白**（`OPENING_PROMPT` + `buildOpeningContext`）：顾客进门时单独调用一次，让 Ta 先说要买什么。这次调用只给模型人设、看得到的样子、好感和核心需求，**痛点、处境、潜在需求、预算一概不给**；`service.js` 再兜一层底：开场白里出现痛点关键词就换成离线句式。深聊开始时这句话作为对话的第一句（`opening: true`）放进 transcript。
+
 把整段对话放进一条 user 消息（而不是多轮 messages）是有意为之：引擎状态（耐心、好感、货架）每轮都在变，无状态调用最简单，也避免了回放历史 assistant 消息带来的格式问题。
 
 ## 5. 模型与调用参数
@@ -174,6 +176,7 @@ say-stream 的 delta ──▶ 字幕逐字显示 ──▶ SentenceSplitter 切
 | 场景 | 模型 | 参数 | 可覆盖的环境变量 |
 |---|---|---|---|
 | 柜台实时对话 | `claude-haiku-5-5` | `messages.stream()` 流式、`effort: "low"`、`max_tokens: 2048`、Structured Outputs（`output_config.format`）、超时 20s、重试 1 次 | `DIALOG_MODEL`、`DIALOG_EFFORT`、`DIALOG_THINKING`（`off` 关闭思考，首字更快）、`DIALOG_TIMEOUT_MS` |
+| 顾客开场白 | 同上（`DIALOG_MODEL`） | `messages.create()` 纯文本、`effort` 同上、`max_tokens: 1024`、超时 8s、不重试；前端在顾客走进门的动画期间请求，失败换离线句式 | 同上 |
 | （Phase 3）日结 AI 导演 | `claude-opus-5-5` | 异步，打烊结算画面期间调用 | — |
 
 降级策略（`service.js`）：Claude 报错（凭证、限流、网络、超时、拒答、输出不合协议）→ 本轮改由离线规则 NPC 代答，游戏不中断，并在对话气泡下标注原因。
@@ -196,7 +199,8 @@ say-stream 的 delta ──▶ 字幕逐字显示 ──▶ SentenceSplitter 切
 | `POST /api/price` | `{ itemId, price }` | morning |
 | `POST /api/open` | — | morning → open |
 | `POST /api/quick` | `{ option: "standard" \| "discount" \| "decline" }` | open |
-| `POST /api/talk/start` | — | open（消耗 1 精力） |
+| `POST /api/opening` | `{ uid }` | open，顾客进门后、深聊前；返回 `{ uid, text }`，已生成过直接返回同一句，顾客换了或已在深聊返回 `text: null` |
+| `POST /api/talk/start` | — | open（精力设了上限时消耗 1） |
 | `POST /api/talk/say` | `{ text }` | open，对话中 |
 | `POST /api/talk/say-stream` | `{ text }` | open，对话中；返回 NDJSON 事件流（见第 2 节） |
 | `POST /api/talk/accept` | — | open，有报价时 |

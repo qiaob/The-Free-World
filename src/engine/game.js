@@ -320,7 +320,8 @@ export function startTalk(state) {
     round: 0,
     patience: c.maxPatience,
     maxPatience: c.maxPatience,
-    transcript: [],
+    // 顾客进门时说过的开场白就是对话的第一句（opening 标记：前端不再重复朗读）
+    transcript: c.opening ? [{ speaker: "npc", text: c.opening, emotion: "neutral", opening: true }] : [],
     affinityGained: 0,
     offer: null,
     memory: "",
@@ -331,6 +332,19 @@ export function startTalk(state) {
     lastCall: false,
   };
   log(state, "talk", `你放下手里的活，认真和${c.name}聊了起来。`);
+}
+
+/**
+ * 记下顾客进门时说的开场白（AI 生成，只是台词，不影响数值）。
+ * 顾客已经换了、或者已经开始深聊时不再写入，返回 false。
+ */
+export function setOpening(state, uid, text) {
+  const c = state.current;
+  if (!c || c.uid !== uid || state.talk || c.opening) return false;
+  const line = String(text ?? "").trim().slice(0, 80);
+  if (!line) return false;
+  c.opening = line;
+  return true;
 }
 
 /**
@@ -393,15 +407,17 @@ export function buildNpcContext(state, { injection = false } = {}) {
       stock: stockOf(state, id),
     })),
     weather: WEATHERS[state.weather].label,
-    talk: {
-      round: t.round,
-      maxRounds: G.maxRoundsPerTalk,
-      patience: t.patience,
-      maxPatience: t.maxPatience,
-      painHit: t.painHit,
-      transcript: t.transcript.map((x) => ({ ...x })),
-      lastPlayerText: t.transcript.filter((x) => x.speaker === "player").at(-1)?.text ?? "",
-    },
+    talk: t
+      ? {
+          round: t.round,
+          maxRounds: G.maxRoundsPerTalk,
+          patience: t.patience,
+          maxPatience: t.maxPatience,
+          painHit: t.painHit,
+          transcript: t.transcript.map((x) => ({ ...x })),
+          lastPlayerText: t.transcript.filter((x) => x.speaker === "player").at(-1)?.text ?? "",
+        }
+      : null, // 还没开始深聊（例如生成开场白时）
     flags: { injection },
   };
 }
@@ -694,6 +710,7 @@ export function publicView(state) {
           tags: c.tags,
           affinity: affinityOf(state, c),
           premiumCapPct: Math.round(premiumCap(affinityOf(state, c)) * 100),
+          opening: c.opening ?? null, // 进门时说的话（只说要买什么，不含痛点和预算）
         }
       : null,
     talk: t

@@ -37,6 +37,8 @@ let customerUid = null;
 let customerChar = null;
 let overhead = null;
 let thought = null;
+let openingBubble = null; // 顾客进门开口时头顶冒的那句话
+let openingSaid = null; // 已经说出开场白的顾客 uid
 let deltaTimer = null;
 let transcriptSeen = 0;
 let modal = null;
@@ -123,6 +125,32 @@ async function applyView(next, ctx) {
   // 对话结束了还在免按键地听：停下
   if (mic.auto && mic.state === "listening" && !handsFreeActive()) voice.cancel();
   scheduleArm();
+  scheduleAutoLeave();
+}
+
+// 对话结束（成交 / 摔门 / 走人）后顾客自己离开：等最后一句读完、打完，再停一下让你看清结局，下一位进门。
+// 不想等可以点「迎接下一位」或说「下一位」
+const LEAVE_PAUSE_MS = 1500;
+let autoLeave = null; // { uid, timer, readyAt }
+
+function scheduleAutoLeave() {
+  const uid = view.customer?.uid;
+  if (!view.talk?.ended || uid == null || autoLeave?.uid === uid) return;
+  clearTimeout(autoLeave?.timer);
+  autoLeave = { uid, timer: null, readyAt: 0 };
+  const tick = () => {
+    if (view.customer?.uid !== uid || !view.talk?.ended) return; // 已经送走了
+    // 还在读 / 在打字 / 在处理别的操作 / 你正在说话：先等等，之后重新计时
+    const waiting = tts.speaking || typing.shown < typing.full.length || busy || pendingSend || mic.speaking || mic.state === "processing" || (mic.state !== "idle" && !mic.auto);
+    if (waiting) autoLeave.readyAt = 0;
+    else if (!autoLeave.readyAt) {
+      autoLeave.readyAt = performance.now() + LEAVE_PAUSE_MS;
+      renderDialog(); // 打字机打完不会重绘：补一次，让结局那行（成交 / 摔门而去……）显示出来
+    }
+    else if (performance.now() >= autoLeave.readyAt) return runAction("dismiss");
+    autoLeave.timer = setTimeout(tick, 200);
+  };
+  tick();
 }
 
 function updateCamera() {
@@ -137,10 +165,13 @@ async function handleCustomer(prev, newLogs) {
 
   if (customerChar) {
     const leaveLog = newLogs.find((l) => l.kind === "leave" || l.kind === "sale");
+    const ended = prev?.talk?.ended?.reason; // 深聊结束后送走：结局的日志在上一次更新里，按结局定表情
     let mood = "neutral";
-    if (leaveLog?.kind === "sale") {
+    if (leaveLog?.kind === "sale" || ended === "deal") {
       mood = "happy";
       customerChar.holdBag(true);
+    } else if (ended === "patience_out" || ended === "angry_left") {
+      mood = "angry";
     } else if (leaveLog && /摔门|失望|太贵/.test(leaveLog.text)) {
       mood = /摔门/.test(leaveLog.text) ? "angry" : "sad";
     }
@@ -149,11 +180,15 @@ async function handleCustomer(prev, newLogs) {
     customerChar = null;
   }
   customerUid = nextUid;
+  openingSaid = null; // 重新开始后 uid 会从头编号，换了顾客就清掉
 
   if (view.customer) {
+    const c = view.customer;
     const instant = !prev; // 刷新页面时直接站在柜台前
     arriving = !instant;
     renderDialog();
+    // 顾客一进门就要说自己要什么：开场白边走边生成，走进门的动画盖住等待
+    const opening = view.talk ? null : fetchOpening(c);
     if (!instant) await sleep(prev?.customer ? 700 : 250);
     customerChar = await scene.customerEnter(view.customer, { instant });
     arriving = false;
@@ -166,7 +201,44 @@ async function handleCustomer(prev, newLogs) {
     const last = view.talk?.transcript.filter((x) => x.speaker === "npc").at(-1);
     if (last) customerChar.setEmotion(last.emotion);
     renderOverhead();
+    // 刷新页面时已经说过的开场白：只显示，不再读一遍
+    if (opening) sayOpening(c.uid, opening, { quiet: instant && Boolean(c.opening) });
   }
+}
+
+function fetchOpening(c) {
+  if (c.opening) return Promise.resolve(c.opening);
+  return api("/api/opening", { uid: c.uid }).then(
+    (r) => r.text,
+    () => null, // 拿不到就算了：顾客不开口，照常接待
+  );
+}
+
+// 顾客站定后开口：对话框里显示、头顶冒一句、用 Ta 的声音读出来；免按键时读完就开始听你回话
+async function sayOpening(uid, pending, { quiet = false } = {}) {
+  const text = await pending;
+  if (!text || view.customer?.uid !== uid || view.talk || !customerChar || openingSaid === uid) return;
+  view.customer.opening = text;
+  openingSaid = uid;
+  renderAll();
+  if (quiet) return scheduleArm();
+  if (thought) thought.el.style.visibility = "hidden"; // 说话时先收起思考泡泡
+  openingBubble = scene.attachLabel(customerChar, "speech");
+  openingBubble.el.textContent = text;
+  const bubble = openingBubble;
+  setTimeout(() => {
+    bubble.remove();
+    if (openingBubble === bubble) openingBubble = null;
+    if (thought) thought.el.style.visibility = "";
+  }, Math.max(3800, text.length * 220));
+  // 你已经在说话 / 有句话等着发：只显示不朗读，免得麦克风把顾客的声音也录进去
+  if (mic.state === "idle" && !pendingSend) voiceLine(text);
+  scheduleArm(tts.enabled ? 350 : 1500);
+}
+
+function clearOpeningBubble() {
+  openingBubble?.remove();
+  openingBubble = null;
 }
 
 function handleTalk(prev, ctx) {
@@ -179,10 +251,12 @@ function handleTalk(prev, ctx) {
     transcriptSeen = 0;
     thought?.remove();
     thought = null;
+    clearOpeningBubble();
   }
   const fresh = t.transcript.slice(transcriptSeen);
   transcriptSeen = t.transcript.length;
   for (const turn of fresh) {
+    if (turn.opening) continue; // 进门时已经说过了
     if (turn.speaker === "player") {
       speakAsShopkeeper(turn.text);
     } else {
@@ -223,6 +297,7 @@ function clearOverhead() {
   overhead?.remove();
   thought?.remove();
   overhead = thought = null;
+  clearOpeningBubble();
 }
 
 function renderOverhead() {
@@ -391,11 +466,14 @@ function renderDialog() {
     const c = v.customer;
     plate.innerHTML = customerPlate(c);
     const prevLines = narration.length ? `<div class="hint">${narration.map(esc).join("<br>")}</div>` : "";
-    setText(`${prevLines}你注意到 Ta：<div class="tags">${c.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>`);
+    const said = openingSaid === c.uid && c.opening ? `<div class="opening-line">「${esc(c.opening)}」</div>` : "";
+    setText(`${prevLines}${said}你注意到 Ta：<div class="tags">${c.tags.map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</div>`);
+    const verb = said ? "回话" : "开口";
+    const talkSub = handsFreeActive() ? `或者直接${verb}` : `或直接按住 🎙️ ${verb}`;
     actions.innerHTML =
       choice({ label: "⚡ 标准接待", sub: "按标价卖 Ta 的核心需求", action: "quick", data: { option: "standard" } }) +
       choice({ label: "🎁 抹零优惠", sub: "九折，好感 +3", action: "quick", data: { option: "discount" } }) +
-      choice({ label: "💬 深度沟通", sub: `或直接按住 🎙️ 开口${v.energy == null ? "" : ` · 今天还能聊 ${v.energy} 次`}`, action: "talk-start", cls: "blue", disabled: !canTalk(v) }) +
+      choice({ label: "💬 深度沟通", sub: `${talkSub}${v.energy == null ? "" : ` · 今天还能聊 ${v.energy} 次`}`, action: "talk-start", cls: "blue", disabled: !canTalk(v) }) +
       choice({ label: "🚪 不招待", sub: "让 Ta 走", action: "quick", data: { option: "decline" } });
   } else {
     const c = v.customer;
@@ -406,10 +484,12 @@ function renderDialog() {
       setText(esc(stream.text) + '<span class="cursor">▍</span>');
     } else if (busy && pendingSay && !stream?.done) {
       setText(`<span class="thinking-dots">${esc(c.name)} 想了想<span>.</span><span>.</span><span>.</span></span>`);
-    } else if (lastNpc) {
+    } else if (lastNpc && !lastNpc.opening) {
       setText("", `npc-${c.uid}-${t.transcript.length}`, lastNpc.text);
     } else {
-      setText(`<span class="hint">（Ta 看着你，等你开口。${handsFreeActive() ? "直接说话就行，停顿一下会自动发送" : "按住 🎙️ 或空格键说话，松开发送"}。说到心坎上能恢复耐心；每轮都会消耗耐心，最多聊 ${t.maxRounds} 轮。）</span>`);
+      // 还没聊：顾客进门说过的那句（已经读过、打过字了）+ 玩法提示
+      const said = lastNpc ? `<div class="opening-line">「${esc(lastNpc.text)}」</div>` : "";
+      setText(`${said}<span class="hint">（Ta 看着你，等你${said ? "回话" : "开口"}。${handsFreeActive() ? "直接说话就行，停顿一下会自动发送" : "按住 🎙️ 或空格键说话，松开发送"}。说到心坎上能恢复耐心；每轮都会消耗耐心，最多聊 ${t.maxRounds} 轮。）</span>`);
     }
 
     if (t.ended) {
@@ -820,7 +900,10 @@ function voiceContext() {
   if (v.phase === "gameover") return { ok: true, hint: "说「重新开始」" };
   if (!v.customer) return { ok: true, hint: "说「打烊」" };
   const t = v.talk;
-  if (!t) return { ok: true, hint: canTalk(v) ? `按住说话，直接和 ${v.customer.name} 聊` : "说「标准接待」或「抹零」" };
+  if (!t) {
+    if (!canTalk(v)) return { ok: true, hint: "说「标准接待」或「抹零」" };
+    return { ok: true, hint: handsFreeActive() ? `直接回话，和 ${v.customer.name} 聊` : `按住说话，直接和 ${v.customer.name} 聊` };
+  }
   if (t.ended) return { ok: true, hint: v.queueLeft > 0 ? "说「下一位」" : "说「送客」" };
   if (t.lastCall) return { ok: true, hint: "说「成交」或「送客」" };
   if (handsFreeActive()) return { ok: true, hint: t.offer ? "直接说 · 说「成交」就成交" : "直接说话，停顿后自动发送" };
@@ -858,9 +941,8 @@ async function handleUtterance(raw, { auto = false, failed = false } = {}) {
   }
   const t = view.talk;
   if (t && !t.ended && !t.lastCall) return queueSend(text, sendSay);
-  if (auto) return scheduleArm(); // 免按键时没对上口令的话（可能是自言自语/环境声）：忽略，接着听
   if (view.customer && !t && canTalk(view)) {
-    // 顾客刚进门：开口就是深度沟通（等反悔时间过了再开始，作废的话不会白白开一次）
+    // 顾客刚进门：开口（免按键时直接回 Ta 的话）就是深度沟通。等反悔时间过了再开始，作废的话不会白白开一次
     return queueSend(text, async (said) => {
       pendingSay = said;
       renderCaption();
@@ -869,6 +951,7 @@ async function handleUtterance(raw, { auto = false, failed = false } = {}) {
       return sendSay(said);
     });
   }
+  if (auto) return scheduleArm(); // 免按键时没对上口令的话（可能是自言自语/环境声）：忽略，接着听
   toast(`🎙️ 「${text}」—— ${voiceContext().hint || "现在不需要说话"}`);
 }
 
@@ -936,9 +1019,12 @@ function backchannel(chars, start = false) {
 }
 
 // —— 免按键对话：顾客说完 → 自动开始听 → 停顿 → 自动发送 → 顾客边想边说 → …… ——
-// 对话中一直开着；对话结束（成交/离开）后也继续听，直到说「下一位」送走顾客
+// 顾客进门说完要什么就开始听（直接回话进入深度沟通）；对话中一直开着；
+// 对话结束（成交/离开）后也继续听，顾客自己离开前说「下一位」可以马上送走
 function handsFreeActive() {
-  return handsFree && Boolean(voiceMode) && Boolean(view?.talk) && !modal && !arriving;
+  if (!handsFree || !voiceMode || !view || modal || arriving) return false;
+  if (view.talk) return true;
+  return Boolean(view.customer) && openingSaid === view.customer.uid && canTalk(view);
 }
 
 function scheduleArm(delay = 350) {

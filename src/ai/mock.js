@@ -21,6 +21,23 @@ const OPENERS = {
   社恐: ["那、那个……", "嗯……", ""],
 };
 
+// 开场白：按性格套句式，说出要买的核心需求。也是 Claude 生成开场白失败时的兜底
+const UNIT = { water: "瓶", redbull: "罐", coffee: "包", noodles: "桶", bread: "个", milk: "盒", mask: "个", tape: "卷", umbrella: "把", battery: "节", bandaid: "片", notebook: "本" };
+const QTY = ["", "一", "两", "三", "四", "五"];
+const OPENING_STYLE = {
+  爽快: (want) => `老板，来${want}！`,
+  精打细算: (want) => `老板，${want}，算便宜点呗。`,
+  话痨: (want) => `哎哟老板，可算到了，给我拿${want}吧。`,
+  急性子: (want) => `老板快点，${want}，我赶时间！`,
+  多疑: (want) => `老板，有${want}吗？要正经货啊。`,
+  社恐: (want) => `那、那个……麻烦给我${want}，谢谢。`,
+};
+
+export function mockOpening(ctx) {
+  const want = ctx.hidden.core.map((n) => `${QTY[n.qty] ?? n.qty}${UNIT[n.itemId] ?? "份"}${n.name}`).join("、") || "点东西";
+  return (OPENING_STYLE[ctx.npc.personalityLabel] ?? ((w) => `老板，我要${w}。`))(want);
+}
+
 function hash(str) {
   let h = 0;
   for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0;
@@ -204,6 +221,9 @@ export function createMockProvider({
     name: "mock",
     label: "离线规则 NPC",
     streaming: true,
+    async opening(ctx) {
+      return mockOpening(ctx);
+    },
     async npcTurn(ctx) {
       return mockNpcTurn(ctx);
     },
