@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { GameService } from "./src/service.js";
 import { GameError } from "./src/engine/game.js";
 import { createProvider } from "./src/ai/index.js";
+import { createStt, AUDIO_TYPES } from "./src/stt.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const publicDir = path.join(here, "public");
@@ -16,9 +17,12 @@ const PORT = Number(process.env.PORT) || 3000;
 const SAVE_PATH = process.env.SAVE_PATH || path.join(here, "saves", "save.json");
 
 const provider = createProvider();
-const game = new GameService({ provider, savePath: SAVE_PATH });
+const stt = createStt();
+const game = new GameService({ provider, savePath: SAVE_PATH, info: { stt: { server: Boolean(stt), label: stt?.label ?? null } } });
+const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
 
-const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml" };
+const threeDir = path.join(here, "node_modules", "three");
+const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png" };
 
 const routes = {
   "GET /api/state": () => ({ view: game.view() }),
@@ -36,27 +40,56 @@ const routes = {
   "POST /api/next-day": () => game.nextDay(),
 };
 
-function readBody(req) {
+// 读取请求体；超过上限时立即报错，但不直接掐断连接，这样客户端还能收到 413 说明
+class TooLargeError extends GameError {}
+
+function readRaw(req, limit, message) {
   return new Promise((resolve, reject) => {
+    if (Number(req.headers["content-length"]) > limit) {
+      req.resume();
+      return reject(new TooLargeError(message));
+    }
     let size = 0;
+    let tooLarge = false;
     const chunks = [];
     req.on("data", (c) => {
+      if (tooLarge) return;
       size += c.length;
-      if (size > 16 * 1024) {
-        reject(new GameError("请求体过大"));
-        req.destroy();
+      if (size > limit) {
+        tooLarge = true;
+        chunks.length = 0;
+        reject(new TooLargeError(message));
       } else chunks.push(c);
     });
-    req.on("end", () => {
-      if (!chunks.length) return resolve({});
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
-      } catch {
-        reject(new GameError("请求不是合法的 JSON"));
-      }
-    });
+    req.on("end", () => tooLarge || resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
+}
+
+// 语音识别：前端上传录音（audio/*），服务端转给配置好的 STT 服务
+async function handleStt(req, res) {
+  if (!stt) return send(res, 501, { error: "服务端没有配置语音识别（STT_BASE_URL）" });
+  const type = String(req.headers["content-type"] ?? "").split(";")[0].trim();
+  if (!AUDIO_TYPES.includes(type)) return send(res, 415, { error: `不支持的音频格式：${type || "未知"}` });
+  try {
+    const audio = await readRaw(req, MAX_AUDIO_BYTES, "录音太长了，请说短一点");
+    const text = await stt.transcribe(audio, type);
+    send(res, 200, { text });
+  } catch (error) {
+    if (error instanceof TooLargeError) return send(res, 413, { error: error.message });
+    console.warn("[stt]", error.message);
+    send(res, 502, { error: "语音识别服务暂时不可用" });
+  }
+}
+
+async function readBody(req) {
+  const raw = await readRaw(req, 16 * 1024, "请求体过大");
+  if (!raw.length) return {};
+  try {
+    return JSON.parse(raw.toString("utf8"));
+  } catch {
+    throw new GameError("请求不是合法的 JSON");
+  }
 }
 
 function send(res, status, body, type = "application/json; charset=utf-8") {
@@ -64,11 +97,22 @@ function send(res, status, body, type = "application/json; charset=utf-8") {
   res.end(type.startsWith("application/json") ? JSON.stringify(body) : body);
 }
 
+// /vendor/three/* → node_modules/three/{build,examples/jsm}（前端通过 importmap 引用 Three.js）
+function resolveStatic(pathname) {
+  const rel = pathname === "/" ? "index.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
+  if (rel.startsWith("vendor/three/")) {
+    const file = path.resolve(threeDir, rel.slice("vendor/three/".length));
+    const allowed = [path.join(threeDir, "build") + path.sep, path.join(threeDir, "examples", "jsm") + path.sep];
+    return allowed.some((dir) => file.startsWith(dir)) ? file : null;
+  }
+  const file = path.resolve(publicDir, rel);
+  return file.startsWith(publicDir + path.sep) ? file : null;
+}
+
 function serveStatic(req, res) {
   const url = new URL(req.url, "http://localhost");
-  const rel = url.pathname === "/" ? "index.html" : decodeURIComponent(url.pathname).replace(/^\/+/, "");
-  const file = path.resolve(publicDir, rel);
-  if (!file.startsWith(publicDir + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
+  const file = resolveStatic(url.pathname);
+  if (!file || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
     return send(res, 404, "Not found", "text/plain; charset=utf-8");
   }
   send(res, 200, fs.readFileSync(file), MIME[path.extname(file)] ?? "application/octet-stream");
@@ -76,6 +120,7 @@ function serveStatic(req, res) {
 
 const server = http.createServer(async (req, res) => {
   const { pathname } = new URL(req.url, "http://localhost");
+  if (req.method === "POST" && pathname === "/api/stt") return handleStt(req, res);
   const handler = routes[`${req.method} ${pathname}`];
   if (!handler) {
     if (req.method === "GET" && !pathname.startsWith("/api/")) return serveStatic(req, res);
@@ -95,4 +140,5 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`🏪 AI 杂货铺已开张：http://localhost:${PORT}`);
   console.log(`   对话引擎：${provider.label}${provider.name === "mock" ? "（设置 ANTHROPIC_API_KEY 或 AI_PROVIDER=claude 以启用 Claude）" : ""}`);
+  console.log(`   语音识别：${stt ? `服务端 ${stt.label}` : "浏览器内置（设置 STT_BASE_URL 以启用服务端识别）"}`);
 });

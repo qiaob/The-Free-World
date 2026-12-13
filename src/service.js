@@ -7,8 +7,9 @@ import * as engine from "./engine/game.js";
 import { mockProvider } from "./ai/mock.js";
 
 export class GameService {
-  constructor({ provider = mockProvider, savePath = null } = {}) {
+  constructor({ provider = mockProvider, savePath = null, info = {} } = {}) {
     this.provider = provider;
+    this.info = info;
     this.savePath = savePath;
     this.state = this.#load() ?? engine.createGame();
     this.chain = Promise.resolve();
@@ -38,7 +39,7 @@ export class GameService {
   }
 
   view() {
-    return { ...engine.publicView(this.state), ai: { provider: this.provider.name, label: this.provider.label } };
+    return { ...engine.publicView(this.state), ai: { provider: this.provider.name, label: this.provider.label }, ...this.info };
   }
 
   #sync(fn) {

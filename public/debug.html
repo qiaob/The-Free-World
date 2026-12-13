@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI 杂货铺 · 调试版</title>
+  <link rel="stylesheet" href="/debug.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">🏪 街角杂货铺</div>
+    <div class="stats" id="stats"></div>
+    <div class="topbar-right">
+      <span class="ai-badge" id="ai-badge"></span>
+      <button class="btn ghost small" data-action="new-game">新游戏</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel shelf">
+      <h2>货架</h2>
+      <div id="shelf"></div>
+    </section>
+
+    <section class="panel counter">
+      <h2>柜台</h2>
+      <div id="counter"></div>
+    </section>
+
+    <aside class="panel side">
+      <h2>街坊</h2>
+      <div id="neighbors"></div>
+      <h2>流水</h2>
+      <ul class="log" id="log"></ul>
+    </aside>
+  </main>
+
+  <div class="toast" id="toast" hidden></div>
+  <script type="module" src="/debug.js"></script>
+</body>
+</html>

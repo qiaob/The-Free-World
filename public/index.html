@@ -2,40 +2,67 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AI 杂货铺</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>街角杂货铺</title>
   <link rel="stylesheet" href="/style.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three/build/three.module.js",
+        "three/addons/": "/vendor/three/examples/jsm/"
+      }
+    }
+  </script>
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">🏪 街角杂货铺</div>
-    <div class="stats" id="stats"></div>
-    <div class="topbar-right">
-      <span class="ai-badge" id="ai-badge"></span>
-      <button class="btn ghost small" data-action="new-game">新游戏</button>
+  <div id="stage"></div>
+
+  <!-- 顶部 HUD -->
+  <header class="hud">
+    <div class="hud-left">
+      <div class="hud-pill day" id="hud-day"></div>
     </div>
+    <div class="hud-right" id="hud-stats"></div>
   </header>
 
-  <main class="layout">
-    <section class="panel shelf">
-      <h2>货架</h2>
-      <div id="shelf"></div>
-    </section>
+  <!-- 左侧工具栏 -->
+  <nav class="toolbar">
+    <button class="tool" data-open="stock" title="进货与定价">📦<span>进货</span></button>
+    <button class="tool" data-open="neighbors" title="街坊">👥<span>街坊</span></button>
+    <button class="tool" data-open="log" title="流水账">📜<span>流水</span></button>
+    <button class="tool" id="tts-toggle" data-action="toggle-tts" title="顾客台词朗读">🔊<span>朗读</span></button>
+    <button class="tool" data-open="menu" title="菜单">⚙️<span>菜单</span></button>
+  </nav>
 
-    <section class="panel counter">
-      <h2>柜台</h2>
-      <div id="counter"></div>
-    </section>
+  <!-- 规则引擎提示流 -->
+  <aside class="guard-feed" id="guard-feed"></aside>
 
-    <aside class="panel side">
-      <h2>街坊</h2>
-      <div id="neighbors"></div>
-      <h2>流水</h2>
-      <ul class="log" id="log"></ul>
-    </aside>
-  </main>
+  <!-- 顾客报价小票 -->
+  <div class="receipt" id="receipt" hidden></div>
+
+  <!-- 底部对白框 -->
+  <section class="dialog" id="dialog">
+    <div class="nameplate" id="nameplate"></div>
+    <div class="caption" id="caption" hidden></div>
+    <div class="dialog-text" id="dialog-text"></div>
+    <div class="dialog-actions" id="dialog-actions"></div>
+    <!-- 语音输入：按住说话（核心交互）。放在对白框外层，重绘对白时不会打断正在按住的手势 -->
+    <div class="mic-dock">
+      <button class="mic" id="mic" type="button" aria-label="按住说话" disabled>
+        <span class="mic-ring"></span><span class="mic-icon">🎙️</span><span class="mic-label" id="mic-label">按住 说话</span>
+      </button>
+      <div class="mic-hint" id="mic-hint"></div>
+    </div>
+  </section>
+
+  <!-- 弹窗 -->
+  <div class="modal-backdrop" id="modal" hidden>
+    <div class="modal" id="modal-body"></div>
+  </div>
 
   <div class="toast" id="toast" hidden></div>
-  <script type="module" src="/app.js"></script>
+  <div class="loading" id="loading">正在布置店铺……</div>
+
+  <script type="module" src="/js/main.js"></script>
 </body>
 </html>

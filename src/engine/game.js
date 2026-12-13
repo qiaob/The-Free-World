@@ -650,7 +650,8 @@ export function nextDay(state) {
 // ———————————————————— 日志 & 视图 ————————————————————
 
 function log(state, kind, text) {
-  state.log.push({ day: state.day, kind, text });
+  state.logSeq = (state.logSeq ?? 0) + 1;
+  state.log.push({ id: state.logSeq, day: state.day, kind, text });
   if (state.log.length > C.logKeep) state.log.splice(0, state.log.length - C.logKeep);
 }
 
