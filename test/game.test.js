@@ -156,3 +156,17 @@ test("单次对话有硬轮数上限：一直说中痛点也不能无限聊下�
   }
   assert.ok(calls <= 6, `最多 6 轮，实际 ${calls}`);
 });
+
+test("深度沟通不限次数：一天里可以和每位客人都深聊", () => {
+  const s = g.createGame(5);
+  g.openShop(s);
+  const total = s.queue.length + 1;
+  assert.ok(total > 3, `客流太少，测不出原来的每日 3 次上限：${total}`);
+  for (let i = 0; i < total; i++) {
+    g.startTalk(s);
+    g.endTalk(s);
+    g.dismissCustomer(s);
+  }
+  assert.equal(s.today.deepTalks, total);
+  assert.equal(g.publicView(s).energy, null);
+});

@@ -64,7 +64,7 @@ function renderStats() {
     `<span class="stat">📅 第 ${v.day} 天 ${v.weather.icon}${esc(v.weather.label)}</span>`,
     `<span class="stat">💰 ¥${v.cash}</span>`,
     `<span class="stat">⭐ 口碑 ${v.reputation}</span>`,
-    `<span class="stat">⚡ 精力 ${v.energy}/${v.maxEnergy}</span>`,
+    `<span class="stat">⚡ 精力 ${v.maxEnergy == null ? "不限" : `${v.energy}/${v.maxEnergy}`}</span>`,
     `<span class="stat ${rentWarn ? "warn" : ""}">🏠 ${v.daysToRent === 0 ? "今天交房租" : `${v.daysToRent} 天后交房租`}（¥${v.rentAmount}）</span>`,
   ].join("");
   $("ai-badge").textContent = `对话引擎：${v.ai.label}`;
@@ -142,11 +142,11 @@ function customerHtml() {
 
 function quickHtml() {
   const d = busy ? "disabled" : "";
-  const noEnergy = view.energy <= 0 ? "disabled" : d;
+  const noEnergy = view.energy != null && view.energy <= 0 ? "disabled" : d; // energy 为 null：不限次数
   return `<div class="actions">
     <button class="btn action-card" data-action="quick" data-option="standard" ${d}>⚡ 标准接待<small>按标价卖 Ta 的核心需求</small></button>
     <button class="btn light action-card" data-action="quick" data-option="discount" ${d}>🎁 抹零优惠<small>九折，好感 +3</small></button>
-    <button class="btn blue action-card" data-action="talk-start" ${noEnergy}>💬 深度沟通<small>消耗 1 精力 · 高风险高回报</small></button>
+    <button class="btn blue action-card" data-action="talk-start" ${noEnergy}>💬 深度沟通<small>${view.maxEnergy == null ? "不限次数" : "消耗 1 精力"} · 高风险高回报</small></button>
     <button class="btn ghost action-card" data-action="quick" data-option="decline" ${d}>🚪 不招待<small>让 Ta 走</small></button>
   </div>`;
 }

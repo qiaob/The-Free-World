@@ -6,7 +6,7 @@ export const CONFIG = {
   rentAmount: 300,          // 每 rentCycle 天交一次房租
   rentCycle: 7,
   dailyFixedCost: 10,       // 水电杂费
-  energyPerDay: 3,          // 每天可进行的深度沟通次数（控制成本 + 防疲劳）
+  energyPerDay: null,       // 每天可进行的深度沟通次数；null = 不限。要控制成本 / 防疲劳时改成数字（原来是 3）
   baseCustomers: 5,         // 每日客流 = baseCustomers + floor(口碑 / repPerExtraCustomer)
   repPerExtraCustomer: 15,
   minCustomers: 4,

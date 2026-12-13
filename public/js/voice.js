@@ -30,6 +30,8 @@ const VAD = {
 export function voiceSupport() {
   return {
     browser: Boolean(SR),
+    // Brave 留着 SpeechRecognition 接口，但没有接识别服务：每次开始不到半秒就报 network 错误
+    brave: Boolean(navigator.brave),
     recorder: Boolean(navigator.mediaDevices?.getUserMedia && window.AudioWorkletNode),
   };
 }
@@ -47,6 +49,8 @@ const SR_ERRORS = {
   "audio-capture": "没有检测到麦克风",
   "language-not-supported": "浏览器不支持中文语音识别",
 };
+// 出了这些错，这个浏览器的识别这次就用不了了（权限、麦克风之类的问题用户还能自己解决，不算）
+const SR_FATAL = new Set(["network", "service-not-allowed", "language-not-supported"]);
 
 function rms(frame) {
   let sum = 0;
@@ -128,7 +132,7 @@ export class VoiceInput {
     if (this.state !== "idle" || !this.mode) return false;
     this.session = (this.session ?? 0) + 1;
     const session = this.session;
-    Object.assign(this, { auto, cancelled: false, stopRequested: false, finalText: "", interimText: "" });
+    Object.assign(this, { auto, cancelled: false, stopRequested: false, finalText: "", interimText: "", srError: null });
     this.#resetUtterance();
     clearTimeout(this.releaseTimer);
     this.#setState("listening");
@@ -374,9 +378,9 @@ export class VoiceInput {
       this.cb.onInterim?.(finalText + interim);
     };
     rec.onerror = (e) => {
-      if (e.error === "aborted" || e.error === "no-speech") return;
+      if (rec !== this.rec || e.error === "aborted" || e.error === "no-speech") return;
       this.srError = e.error;
-      this.cb.onError?.(SR_ERRORS[e.error] ?? `语音识别出错：${e.error}`);
+      this.cb.onError?.(SR_ERRORS[e.error] ?? `语音识别出错：${e.error}`, { fatal: SR_FATAL.has(e.error) });
     };
     rec.onend = () => {
       if (rec !== this.rec) return;
@@ -395,7 +399,6 @@ export class VoiceInput {
       clearInterval(this.endpointTimer);
       this.endpointTimer = setInterval(() => this.state === "listening" && this.#browserEndpoint(), 200);
     }
-    this.srError = null;
     try {
       rec.start();
     } catch (e) {
@@ -409,9 +412,10 @@ export class VoiceInput {
     if (this.state === "idle") return;
     const result = (text ?? this.finalText + this.interimText).trim();
     const auto = this.auto;
+    const failed = Boolean(this.srError); // 识别出错收尾：原因已经通过 onError 提示过了
     this.#reset();
     this.#setState("idle");
-    if (!this.cancelled) this.cb.onFinal?.(result, { auto });
+    if (!this.cancelled) this.cb.onFinal?.(result, { auto, failed });
   }
 
   #reset() {

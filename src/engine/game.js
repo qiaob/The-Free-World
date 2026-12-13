@@ -310,8 +310,10 @@ export function quickServe(state, option) {
 export function startTalk(state) {
   requireCustomer(state);
   if (state.talk) throw new GameError("已经在深度沟通中");
-  if (state.energy <= 0) throw new GameError("今天精力不够了，只能用快捷选项接待");
-  state.energy--;
+  if (C.energyPerDay != null) {
+    if (state.energy <= 0) throw new GameError("今天精力不够了，只能用快捷选项接待");
+    state.energy--;
+  }
   state.today.deepTalks++;
   const c = state.current;
   state.talk = {
@@ -664,7 +666,7 @@ export function publicView(state) {
     phase: state.phase,
     cash: state.cash,
     reputation: state.reputation,
-    energy: state.energy,
+    energy: C.energyPerDay == null ? null : state.energy, // null：深度沟通不限次数
     maxEnergy: C.energyPerDay,
     weather: WEATHERS[state.weather],
     daysToRent: C.rentCycle - ((state.day - 1) % C.rentCycle) - 1,

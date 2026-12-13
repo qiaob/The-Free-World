@@ -275,11 +275,13 @@ function addGuardCard(notes) {
 
 // ———————————————— HUD ————————————————
 
+const canTalk = (v) => v.energy == null || v.energy > 0; // energy 为 null：深度沟通不限次数
+
 function renderHud(prev) {
   const v = view;
   const phaseLabel = { morning: "清晨 · 备货", open: "营业中", settlement: "打烊", gameover: "破产" }[v.phase];
   $("hud-day").innerHTML = `📅 第 ${v.day} 天 ${v.weather.icon}${esc(v.weather.label)}<small>${phaseLabel}</small>`;
-  const bolts = Array.from({ length: v.maxEnergy }, (_, i) => `<span class="bolt ${i < v.energy ? "on" : ""}">⚡</span>`).join("");
+  const bolts = v.maxEnergy == null ? "💬 不限次数" : Array.from({ length: v.maxEnergy }, (_, i) => `<span class="bolt ${i < v.energy ? "on" : ""}">⚡</span>`).join("");
   const rentWarn = v.daysToRent <= 1;
   $("hud-stats").innerHTML = [
     `<div class="hud-pill" id="hud-cash">💰 ¥${v.cash}</div>`,
@@ -393,7 +395,7 @@ function renderDialog() {
     actions.innerHTML =
       choice({ label: "⚡ 标准接待", sub: "按标价卖 Ta 的核心需求", action: "quick", data: { option: "standard" } }) +
       choice({ label: "🎁 抹零优惠", sub: "九折，好感 +3", action: "quick", data: { option: "discount" } }) +
-      choice({ label: "💬 深度沟通", sub: `或直接按住 🎙️ 开口 · 今天还能聊 ${v.energy} 次`, action: "talk-start", cls: "blue", disabled: v.energy <= 0 }) +
+      choice({ label: "💬 深度沟通", sub: `或直接按住 🎙️ 开口${v.energy == null ? "" : ` · 今天还能聊 ${v.energy} 次`}`, action: "talk-start", cls: "blue", disabled: !canTalk(v) }) +
       choice({ label: "🚪 不招待", sub: "让 Ta 走", action: "quick", data: { option: "decline" } });
   } else {
     const c = v.customer;
@@ -466,6 +468,7 @@ function renderReceipt() {
 // ———————————————— 弹窗 ————————————————
 
 function openModal(kind, opts = {}) {
+  discardPendingSend();
   if (mic.auto && mic.state === "listening") voice.cancel();
   modal = { kind, ...opts };
   $("modal").hidden = false;
@@ -550,7 +553,7 @@ function renderModal() {
       </div>
       <h3>🎙️ 语音</h3>
       <div class="menu-list">
-        ${choice({ label: "🌐 浏览器识别", sub: support.browser ? "Chrome / Edge 自带，边说边出字幕（音频由浏览器交给其厂商的语音服务识别）" : "当前浏览器不支持", action: "voice-mode", data: { mode: "browser" }, cls: voiceMode === "browser" ? "primary" : "", disabled: !availableModes().browser })}
+        ${choice({ label: "🌐 浏览器识别", sub: !support.browser ? "当前浏览器不支持" : browserVoiceIssue ?? "Chrome / Edge 自带，边说边出字幕（音频由浏览器交给其厂商的语音服务识别）", action: "voice-mode", data: { mode: "browser" }, cls: voiceMode === "browser" ? "primary" : "", disabled: !availableModes().browser })}
         ${choice({ label: "🖥️ 服务器识别", sub: v.stt?.server ? `录音上传到本游戏服务器 → ${esc(v.stt.label)}` : "服务端未配置 STT_BASE_URL", action: "voice-mode", data: { mode: "server" }, cls: voiceMode === "server" ? "primary" : "", disabled: !availableModes().server })}
         ${choice({ label: handsFree ? "🎧 免按键对话：开" : "🎧 免按键对话：关", sub: "深度沟通时一直在听，说完停顿自动发送；顾客说话时暂停收音，按住 🎙️ 可插话", action: "toggle-hands-free", disabled: !voiceMode })}
         ${choice({ label: tts.enabled ? "🔊 顾客朗读：开" : "🔇 顾客朗读：关", sub: tts.supported ? "用浏览器语音读出顾客的台词" : "当前浏览器不支持", action: "toggle-tts", disabled: !tts.supported })}
@@ -580,6 +583,7 @@ function toast(msg) {
 document.addEventListener("click", (e) => {
   const sug = e.target.closest("[data-suggest]");
   if (sug && !sug.disabled) {
+    discardPendingSend(); // 选了建议话术：以它为准
     const input = $("say-input");
     if (input) {
       input.value = sug.dataset.suggest;
@@ -600,6 +604,7 @@ document.addEventListener("click", (e) => {
 });
 
 function runAction(a, data = {}) {
+  discardPendingSend(); // 点了别的操作：还没发出的话不再发
   switch (a) {
     case "close-modal": return closeModal();
     case "open-stock": return openModal("stock");
@@ -641,6 +646,7 @@ function runAction(a, data = {}) {
 document.addEventListener("submit", (e) => {
   if (e.target.id !== "say-form") return;
   e.preventDefault();
+  discardPendingSend();
   if (mic.state !== "idle") voice.cancel();
   sendSay($("say-input").value.trim());
 });
@@ -725,9 +731,13 @@ async function onStreamEvent(e) {
 const support = voiceSupport();
 const coarsePointer = matchMedia("(pointer: coarse)").matches;
 let voiceMode; // undefined = 还没选；null = 不可用
+// 浏览器识别用不了的原因：Brave 一打开就知道；其他浏览器要等识别报了 network 之类的错才知道，之后这次就不再用它
+let browserVoiceIssue = support.brave ? "Brave 不支持浏览器语音识别：请用 Chrome / Edge 打开，或在服务端配置 STT" : null;
 const mic = { state: "idle", text: "", latched: false, holding: false, auto: false, speaking: false, downAt: 0, spaceHeld: false, bubble: null };
 let handsFree = localStorage.getItem("handsFree") !== "off"; // 深度沟通时免按键（默认开）
 let armTimer = null;
+const SEND_DELAY_MS = 1000;
+let pendingSend = null; // 识别出来、还没发出的话：{ text, send, timer, at }
 let autoErrors = 0;
 let lastNod = 0;
 let nodChars = 0;
@@ -762,9 +772,14 @@ const voice = new VoiceInput({
     renderOverhead();
     renderMic();
   },
-  onFinal: (text, { auto }) => handleUtterance(text, { auto }),
-  onError(msg) {
+  onFinal: (text, opts) => handleUtterance(text, opts),
+  onError(msg, { fatal = false } = {}) {
     toast(msg);
+    if (fatal && voiceMode === "browser") {
+      browserVoiceIssue = msg;
+      pickVoiceMode(); // 有服务器识别就换过去，没有就停用麦克风并在旁边写明原因
+      renderAll();
+    }
     if (mic.auto && ++autoErrors >= 2) setHandsFree(false); // 免按键连续出错：停下，免得反复报错
   },
   onLevel(lvl) {
@@ -776,7 +791,7 @@ const voice = new VoiceInput({
 function availableModes() {
   const secure = window.isSecureContext;
   return {
-    browser: secure && support.browser,
+    browser: secure && support.browser && !browserVoiceIssue,
     server: secure && support.recorder && Boolean(view?.stt?.server),
   };
 }
@@ -791,6 +806,7 @@ function pickVoiceMode() {
 function micUnavailableReason() {
   if (voiceMode) return null;
   if (!window.isSecureContext) return "语音需要用 localhost 或 https 打开";
+  if (browserVoiceIssue && support.browser) return browserVoiceIssue;
   if (!support.browser && !view?.stt?.server) return "这个浏览器不支持语音识别：请用 Chrome / Edge，或在服务端配置 STT";
   return "这个浏览器不能录音";
 }
@@ -804,7 +820,7 @@ function voiceContext() {
   if (v.phase === "gameover") return { ok: true, hint: "说「重新开始」" };
   if (!v.customer) return { ok: true, hint: "说「打烊」" };
   const t = v.talk;
-  if (!t) return { ok: true, hint: v.energy > 0 ? `按住说话，直接和 ${v.customer.name} 聊` : "说「标准接待」或「抹零」" };
+  if (!t) return { ok: true, hint: canTalk(v) ? `按住说话，直接和 ${v.customer.name} 聊` : "说「标准接待」或「抹零」" };
   if (t.ended) return { ok: true, hint: v.queueLeft > 0 ? "说「下一位」" : "说「送客」" };
   if (t.lastCall) return { ok: true, hint: "说「成交」或「送客」" };
   if (handsFreeActive()) return { ok: true, hint: t.offer ? "直接说 · 说「成交」就成交" : "直接说话，停顿后自动发送" };
@@ -826,10 +842,11 @@ const VOICE_COMMANDS = [
   { when: (v) => v.talk?.ended, re: /下一位|下一个|送客|再见|慢走|拜拜/, run: () => runAction("dismiss") },
 ];
 
-async function handleUtterance(raw, { auto = false } = {}) {
+async function handleUtterance(raw, { auto = false, failed = false } = {}) {
   const text = raw.trim().slice(0, 200);
   if (!text) {
     if (auto) return scheduleArm(); // 免按键：没听到内容就接着听
+    if (failed) return; // 识别出错：错误原因刚提示过，别用「没听清」盖掉
     return toast("🎙️ 没听清，再说一次？");
   }
   autoErrors = 0;
@@ -840,17 +857,50 @@ async function handleUtterance(raw, { auto = false } = {}) {
     return cmd.run();
   }
   const t = view.talk;
-  if (t && !t.ended && !t.lastCall) return sendSay(text);
+  if (t && !t.ended && !t.lastCall) return queueSend(text, sendSay);
   if (auto) return scheduleArm(); // 免按键时没对上口令的话（可能是自言自语/环境声）：忽略，接着听
-  if (view.customer && !t && view.energy > 0) {
-    // 顾客刚进门：开口就是深度沟通
-    pendingSay = text;
-    renderCaption();
-    voice.warmUp();
-    await act("/api/talk/start");
-    return sendSay(text);
+  if (view.customer && !t && canTalk(view)) {
+    // 顾客刚进门：开口就是深度沟通（等反悔时间过了再开始，作废的话不会白白开一次）
+    return queueSend(text, async (said) => {
+      pendingSay = said;
+      renderCaption();
+      voice.warmUp();
+      await act("/api/talk/start");
+      return sendSay(said);
+    });
   }
   toast(`🎙️ 「${text}」—— ${voiceContext().hint || "现在不需要说话"}`);
+}
+
+// 识别出来的话先停 1 秒再发：这期间按空格 / 🎙️ 重说，Esc 或点字幕改成打字，回车立刻发
+function queueSend(text, send) {
+  discardPendingSend();
+  pendingSend = { text, send, at: performance.now(), timer: setTimeout(commitPendingSend, SEND_DELAY_MS) };
+  renderCaption();
+  renderMic();
+}
+
+function commitPendingSend() {
+  const p = pendingSend;
+  if (!p) return;
+  clearTimeout(p.timer);
+  pendingSend = null;
+  p.send(p.text);
+}
+
+/** 作废还没发出的话。toInput：放进输入框接着改 */
+function discardPendingSend({ toInput = false } = {}) {
+  const p = pendingSend;
+  if (!p) return;
+  clearTimeout(p.timer);
+  pendingSend = null;
+  renderCaption();
+  renderMic();
+  if (!toInput) return;
+  const input = $("say-input");
+  if (!input) return toast("🎙️ 这句没发出去，可以重新说");
+  input.value = p.text;
+  input.focus();
 }
 
 /** kind: pointer（按住麦克风）| key（按住空格）| auto（免按键，VAD 判断说完） */
@@ -894,7 +944,7 @@ function handsFreeActive() {
 function scheduleArm(delay = 350) {
   clearTimeout(armTimer);
   armTimer = setTimeout(() => {
-    if (!handsFreeActive() || busy || mic.state !== "idle" || tts.speaking) return;
+    if (!handsFreeActive() || busy || mic.state !== "idle" || tts.speaking || pendingSend) return;
     beginListening("auto");
   }, delay);
 }
@@ -924,12 +974,14 @@ function renderMic() {
     listening && mic.auto ? (mic.speaking ? "在听…" : "直接说话")
     : listening ? (mic.latched ? "点一下 发送" : "松开 发送")
     : mic.state === "processing" ? "识别中…"
+    : pendingSend ? "按住 重说"
     : customerSpeaking ? "按住 插话"
     : "按住 说话";
   $("mic-hint").textContent =
     listening && mic.auto ? (mic.speaking ? "在听…停顿一下就发送" : view?.talk?.ended || view?.talk?.lastCall ? `🎧 ${voiceContext().hint}` : "🎧 直接说话 · 点一下改为按住说")
     : listening ? (mic.latched ? "正在听…再点一下发送" : coarsePointer ? "松开发送" : "松开发送 · Esc 取消")
     : mic.state === "processing" ? "识别中…"
+    : pendingSend ? "马上发送…说错了就按住重说"
     : reason ?? (busy ? (stream?.text ? "Ta 正在回答…" : "Ta 在想…") : customerSpeaking ? "Ta 在说话…按住可以插话" : ctx.hint);
   const hf = $("hf-toggle");
   hf.hidden = !voiceMode;
@@ -943,7 +995,12 @@ function renderCaption() {
   let html = "";
   if (mic.state === "listening") html = `🎙️ ${mic.text ? esc(mic.text) : '<span class="hint">正在听……</span>'}<span class="cursor">▍</span>`;
   else if (mic.state === "processing") html = `🎙️ ${esc(mic.text)}<span class="hint"> 识别中…</span>`;
-  else if (said && (view?.talk || pendingSay)) {
+  else if (pendingSend) {
+    // 倒计时条：重绘时接着上次的进度走，不从头开始
+    const elapsed = Math.round(performance.now() - pendingSend.at);
+    html = `<b>你</b>「${esc(pendingSend.text)}」<span class="hint"> ${coarsePointer ? "按住 🎙️ 重说 · 点这里改字" : "空格 重说 · Esc 改字 · ↵ 立刻发"}</span>` +
+      `<span class="send-bar" style="animation-duration:${SEND_DELAY_MS}ms;animation-delay:-${elapsed}ms"></span>`;
+  } else if (said && (view?.talk || pendingSay)) {
     html = `<b>你</b>「${esc(said)}」`;
     if (lastTiming?.firstTextMs != null && !pendingSay) {
       html += `<span class="lat" title="服务器从收到你这句话到生成出回复第一个字用了多久（不含语音识别）">⚡ ${(lastTiming.firstTextMs / 1000).toFixed(2)}s</span>`;
@@ -952,6 +1009,7 @@ function renderCaption() {
   el.innerHTML = html;
   el.hidden = !html;
   el.classList.toggle("live", mic.state !== "idle");
+  el.classList.toggle("pending", mic.state === "idle" && Boolean(pendingSend));
 }
 
 const micBtn = $("mic");
@@ -963,6 +1021,7 @@ micBtn.addEventListener("pointerdown", (e) => {
     if (mic.text || mic.speaking) return voice.stop(); // 免按键：点一下立即发送，不等停顿
     voice.cancel(); // 还没开口：改成按住说话
   }
+  discardPendingSend(); // 上一句还没发：作废，重说
   micBtn.setPointerCapture?.(e.pointerId);
   beginListening("pointer");
 });
@@ -982,6 +1041,14 @@ micBtn.addEventListener("contextmenu", (e) => e.preventDefault());
 const isTypingTarget = (el) => el?.closest?.("input, textarea, [contenteditable]");
 
 document.addEventListener("keydown", (e) => {
+  if (pendingSend) {
+    if (e.key === "Escape") return discardPendingSend({ toInput: true });
+    // 回车立刻发；焦点在输入框且已经打了字时，回车照常提交打的字
+    if (e.key === "Enter" && !(isTypingTarget(e.target) && e.target.value?.trim())) {
+      e.preventDefault();
+      return commitPendingSend();
+    }
+  }
   if (e.key === "Escape") {
     if (mic.state !== "idle" && mic.auto) return setHandsFree(false);
     if (mic.state !== "idle") return voice.cancel();
@@ -996,10 +1063,17 @@ document.addEventListener("keydown", (e) => {
       voice.cancel();
     }
     if (mic.state !== "idle") return;
+    if (voiceMode === null) return toast(`🎙️ ${micUnavailableReason()}`); // 语音用不了：说明原因，免得按了没反应
+    discardPendingSend(); // 上一句还没发：作废，重说
     mic.spaceHeld = true;
     beginListening("key");
   }
 });
+// 还没发出的话：点字幕或点进输入框 → 放进输入框改；在输入框里直接打字 → 以打的为准
+$("caption").addEventListener("click", () => discardPendingSend({ toInput: true }));
+document.addEventListener("pointerdown", (e) => e.target.id === "say-input" && discardPendingSend({ toInput: true }));
+document.addEventListener("input", (e) => e.target.id === "say-input" && discardPendingSend());
+
 document.addEventListener("keyup", (e) => {
   if (e.code !== "Space" || !mic.spaceHeld) return;
   e.preventDefault();
