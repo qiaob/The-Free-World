@@ -4,11 +4,12 @@
 
 ```
 ┌──────────────────────── 浏览器 public/ ────────────────────────┐
-│  🎙️ 语音输入（voice.js）  →  文字  →  柜台操作 / 对顾客说的话        │
-│  3D 店铺（scene.js + characters.js）  顾客朗读（tts.js）           │
+│  🎙️ 语音输入（voice.js，VAD 免按键）→ 文字 → 柜台操作 / 对顾客说的话 │
+│  3D 店铺（scene.js + characters.js）  顾客按句流式朗读（tts.js）   │
 │  main.js 把 publicView 的变化翻译成「表演」—— 看不到任何隐藏信息     │
 └───────────────────────────────┬───────────────────────────────┘
                                 │ HTTP JSON（/api/*）  录音（/api/stt）
+                                │ 流式台词（/api/talk/say-stream，NDJSON）
 ┌───────────────────────────────▼───────────────────────────────┐
 │ server.js            无框架 HTTP：静态文件 + 路由                │
 │ src/stt.js           可选：把录音转发给语音识别服务               │
@@ -18,8 +19,9 @@
 │ src/engine/  确定性引擎        │ src/ai/  AI 层                    │
 │  game.js       状态机/经营/客流 │  prompt.js   System + 顾客卡 + 对话 │
 │  guardrails.js 护栏（纯函数）  │  schema.js   结构化输出协议（Zod）  │
-│  config.js     全部数值        │  claude.js   Claude 提供者          │
-│  rng.js        可序列化随机数   │  mock.js     离线规则 NPC           │
+│  config.js     全部数值        │  claude.js   Claude 提供者（流式）  │
+│  rng.js        可序列化随机数   │  stream-json.js 增量取出 reply_text │
+│                               │  mock.js     离线规则 NPC           │
 ├──────────────────────────────┴─────────────────────────────────┤
 │ saves/save.json     单机存档（整个 state 是一个可 JSON 序列化对象）  │
 └────────────────────────────────────────────────────────────────┘
@@ -34,47 +36,84 @@
 
 ## 2. 一轮深度沟通的时序
 
+语音界面走流式接口 `POST /api/talk/say-stream`：台词边生成边下发、边朗读；数值提案仍然要等整段输出完、经过护栏校验后才生效。
+
 ```
-前端            service.say()                 engine                         AI provider
- │  POST /talk/say  │                            │                                │
- │─────────────────▶│ beginPlayerTurn(text) ────▶│ 清洗输入、注入检测、round++      │
- │                  │ buildNpcContext() ───────▶│ 只读快照（含隐藏卡、货架、记忆）   │
- │                  │ provider.npcTurn(ctx) ─────────────────────────────────────▶│ messages.parse()
- │                  │◀──────────────────────────────────────── 原始提案（JSON）─────│
- │                  │   （失败 → mockProvider 代答，并记一条 🛡️ 提示）               │
- │                  │ applyNpcTurn(raw) ────────▶│ validateNpcTurn → 截断/剔除      │
- │                  │                            │ 扣耐心、改好感、更新报价/结束对话  │
- │◀─────────────────│ save() + publicView        │                                │
+前端                     service.sayStream()            engine                      Claude
+ │ POST /talk/say-stream   │                              │                            │
+ │────────────────────────▶│ beginPlayerTurn(text) ──────▶│ 清洗输入、注入检测、round++ │
+ │◀── {type:"start"} ──────│ buildNpcContext() ──────────▶│ 只读快照（隐藏卡、货架、记忆）│
+ │                         │ provider.npcTurnStream(ctx) ──────────────────────────────▶│ messages.stream()
+ │                         │◀─────────────────────────────────── text delta（JSON 片段）─│
+ │                         │  stream-json：从 {"reply_text":"唉，被你… 里取出新增的字        │
+ │◀── {type:"delta"} ──────│                                                            │
+ │  切句 → 朗读第一句        │◀─────────────────────────────────── text delta ────────────│
+ │◀── {type:"delta"} ──────│                                    …                       │
+ │  朗读下一句（排队）        │◀────────────────────────────── finalMessage().parsed_output│
+ │                         │ applyNpcTurn(raw) ──────────▶│ validateNpcTurn → 截断/剔除 │
+ │                         │                              │ 扣耐心、改好感、更新报价     │
+ │◀── {type:"done", result, view, timing} ─ save()        │                            │
 ```
+
+`reply_text` 是 Schema 的第一个字段（`src/ai/schema.js`），所以模型最先输出的就是台词。`src/ai/stream-json.js` 在 JSON 还没生成完时，按字符扫描出 `"reply_text":"` 之后的内容并处理转义（`\n`、`\"`、`\uXXXX` 和代理对），遇到未转义的 `"` 停止。
+
+**出错与降级**：已经下发了部分台词后 Claude 出错（网络、超时、拒答、输出不合协议），服务端先发 `{type:"reset"}` 让前端撤回半句并停止朗读，再由离线规则 NPC 流式代答，并在对话下方标注原因。如果出错发生在第一个字之前，前端看不到任何撤回。
+
+**NDJSON 事件**（每行一个 JSON）：
+
+| `type` | 字段 | 含义 |
+|---|---|---|
+| `start` | — | 玩家这句话已被引擎接受（不合法的操作会直接返回 `error`，不会有 `start`） |
+| `delta` | `text` | 台词新增的字 |
+| `reset` | — | 前面下发的台词作废（AI 出错，改由离线 NPC 重答） |
+| `done` | `result`、`view`、`timing: { firstTextMs, totalMs }` | 校验后的结果和新的游戏视图 |
+| `error` | `error`、`view` | 规则错误或服务端错误 |
+
+非流式的 `POST /api/talk/say` 仍然保留（调试版界面和测试在用），内部走同一套引擎流程。
 
 ## 2.1 语音管线
 
 语音是玩家的主要输入方式。Claude API 只接收文字，所以「听」是独立的一步，识别出的文字与键盘输入走完全相同的接口和护栏。
 
 ```
-按住 🎙️ / 空格
+getUserMedia（回声消除 / 降噪 / 自动增益）
    │
-   ├─ 浏览器识别（默认）：Web Speech API ──── 中间结果 ──▶ 实时字幕 + 店主气泡
-   │                                       └─ 松手 ──▶ 最终文本
+   ▼ AudioWorklet（pcm-worklet.js）→ 主线程降采样到 16kHz，切成 20ms 一帧
+   │
+   ├─ 音量电平 ──▶ 麦克风圈跳动
+   ├─ VAD（能量 + 自适应噪声底）──▶ 开口：👂 + 顾客点头；说完：自动提交（免按键模式）
+   │
+   ├─ 浏览器识别（默认）：Web Speech API（continuous）── 中间结果 ──▶ 实时字幕 + 店主气泡
+   │     说完 = 字幕已定稿且 350ms 没变化 / VAD 判定说完且字幕 250ms 没变化 / 字幕 1.2s 没变化
    │
    └─ 服务器识别（配置了 STT_BASE_URL）：
-        MediaRecorder（webm/opus） ── 松手 ──▶ POST /api/stt（≤8MB，audio/*）
-                                              │ src/stt.js：multipart 转发到
-                                              ▼ {STT_BASE_URL}/audio/transcriptions
-                                            { text } ──▶ 最终文本
+        开口前 300ms 预录 + 语音帧 ──▶ WAV ──▶ POST /api/stt（≤8MB）
+                                           │ src/stt.js：multipart 转发到
+                                           ▼ {STT_BASE_URL}/audio/transcriptions
+                                         { text } ──▶ 最终文本
+        STT_PARTIAL=1 时说话中每 1s 把已录部分发一次 /api/stt?partial=1 ──▶ 实时字幕
+
 最终文本
    ├─ 匹配到当前阶段的口令（开门营业 / 进货 / 成交 / 下一位 / 打烊 …）──▶ 对应按钮的动作
-   ├─ 对话中 ──▶ POST /api/talk/say（与打字完全相同）
-   ├─ 顾客刚进门 ──▶ POST /api/talk/start，再 /api/talk/say（开口即深度沟通）
-   └─ 空 ──▶ 「没听清，再说一次？」
+   ├─ 对话中 ──▶ POST /api/talk/say-stream（与打字完全相同）
+   ├─ 顾客刚进门 ──▶ POST /api/talk/start，再 say-stream（开口即深度沟通）
+   └─ 空 / 免按键时听到的不是口令 ──▶ 静默，继续听
 
-顾客回复 ──▶ 打字机效果 + speechSynthesis 朗读（老街坊各有音高/语速）+ 嘴型
-玩家再次按下 🎙️ ──▶ 立即停止朗读（barge-in）
+say-stream 的 delta ──▶ 字幕逐字显示 ──▶ SentenceSplitter 切句 ──▶ speechSynthesis 排队朗读 + 嘴型
+朗读结束 ──▶ 免按键模式下麦克风自动重新打开
 ```
 
-实现要点（`public/js/voice.js`）：
+**半双工**：顾客在想（💭）和在说（💬）的时候麦克风暂停。浏览器的回声消除对 `speechSynthesis` 的外放声音不可靠，如果一边朗读一边听，很容易把顾客自己的话识别成玩家在说话。插话（barge-in）靠按键：按一下 🎙️ 或空格，朗读立即停止并开始听。
 
-- **按住 / 轻点两种手势**：按住超过 350ms 松手即发送；轻点进入免按住模式，再点一下发送；`Esc` 取消。麦克风按钮放在对白框的固定位置，对白重绘时不会打断正在按住的手势。
+**切句**（`public/js/tts.js` 的 `SentenceSplitter`）：遇到 `。！？!?…~～`（以及后面跟着的引号、括号）就切出一句；一句攒到 14 个字以上时，逗号也可以切，让第一句尽早出声；结尾的 `…` / `~` 先留着，等后面的字到了再判断是不是一整串省略号。
+
+**VAD 参数**（`public/js/voice.js` 的 `VAD`）：连续 80ms 高于阈值算开口；服务器识别下 700ms（浏览器识别下 600ms）低于阈值算说完；短于 240ms 的声音当噪声丢掉；一句最长 15 秒。阈值随环境噪声自适应：开口阈值 = max(0.02, 噪声底 × 3)。
+
+实现要点（`public/js/voice.js`、`public/js/main.js`）：
+
+- **免按键（默认）与按住两种方式**：免按键只在深度沟通开始后生效（开启深聊要消耗精力，不能被环境噪声触发）。顾客说完话、成交后、弹窗关闭后，麦克风自动重新打开，这时说「成交」「下一位」等口令也能识别；免按键时听到的其他话直接忽略；`Esc` 或 🎧 按钮关闭免按键。按住方式下，按住超过 350ms 松手即发送；轻点进入免按住模式，再点一下发送；`Esc` 取消。麦克风按钮放在对白框的固定位置，对白重绘时不会打断正在按住的手势。
+- **出错自动退回按住模式**：免按键时连续两次识别出错（没有麦克风、网络断开等），自动关掉免按键，避免反复弹错误。
+- **⚡ 首字延迟**：`done` 事件里的 `timing.firstTextMs`，即服务端从收到这句话到模型生成出第一个台词字的时间（不含语音识别和网络），显示在玩家那句话的右下角。
 - **麦克风预热**：点「深度沟通」时就打开麦克风；一次说完后流保留 30 秒，连续对话时按下即录。实测在 3D 页面负载高时 `getUserMedia` 可能要 1~2 秒，不预热会吞掉开头的话。
 - **第一次授权**：如果用户在麦克风还没打开时就松手（通常是在点浏览器的授权框），这次不算发言，提示「麦克风准备好了，请再按住说一次」。
 - **安全上下文**：浏览器只在 `localhost` / `https` 下开放麦克风；不满足时按钮置灰并说明原因。
@@ -134,7 +173,7 @@
 
 | 场景 | 模型 | 参数 | 可覆盖的环境变量 |
 |---|---|---|---|
-| 柜台实时对话 | `claude-haiku-5-5` | `effort: "low"`、`max_tokens: 2048`、Structured Outputs（`output_config.format`）、超时 20s、重试 1 次 | `DIALOG_MODEL`、`DIALOG_EFFORT`、`DIALOG_TIMEOUT_MS` |
+| 柜台实时对话 | `claude-haiku-5-5` | `messages.stream()` 流式、`effort: "low"`、`max_tokens: 2048`、Structured Outputs（`output_config.format`）、超时 20s、重试 1 次 | `DIALOG_MODEL`、`DIALOG_EFFORT`、`DIALOG_THINKING`（`off` 关闭思考，首字更快）、`DIALOG_TIMEOUT_MS` |
 | （Phase 3）日结 AI 导演 | `claude-opus-5-5` | 异步，打烊结算画面期间调用 | — |
 
 降级策略（`service.js`）：Claude 报错（凭证、限流、网络、超时、拒答、输出不合协议）→ 本轮改由离线规则 NPC 代答，游戏不中断，并在对话气泡下标注原因。
@@ -159,14 +198,15 @@
 | `POST /api/quick` | `{ option: "standard" \| "discount" \| "decline" }` | open |
 | `POST /api/talk/start` | — | open（消耗 1 精力） |
 | `POST /api/talk/say` | `{ text }` | open，对话中 |
+| `POST /api/talk/say-stream` | `{ text }` | open，对话中；返回 NDJSON 事件流（见第 2 节） |
 | `POST /api/talk/accept` | — | open，有报价时 |
 | `POST /api/talk/end` | — | open，对话中 |
 | `POST /api/dismiss` | — | open，对话结束后 |
 | `POST /api/close` | — | open → settlement / gameover |
 | `POST /api/next-day` | — | settlement → morning |
-| `POST /api/stt` | 原始音频（`Content-Type: audio/webm` 等，≤8MB） | 任意；返回 `{ text }` |
+| `POST /api/stt[?partial=1]` | 原始音频（`Content-Type: audio/wav` 等，≤8MB） | 任意；返回 `{ text }`。`partial=1` 表示说话中途的识别，转发时带上 `X-STT-Partial: 1` 头 |
 
-游戏接口返回 `{ result?, view }`；规则错误返回 400 `{ error, view }`。`view.stt = { server, label }` 告诉前端是否配置了服务器识别。
+游戏接口返回 `{ result?, view }`；规则错误返回 400 `{ error, view }`。`view.stt = { server, label, partial }` 告诉前端是否配置了服务器识别、是否开启了说话中途识别。
 `/api/stt` 的错误：未配置 501、格式不支持 415、录音过大 413、识别服务出错 502。
 
 ## 7. 数据模型
@@ -193,7 +233,12 @@ npm test
 - `test/guardrails.test.js`：溢价上限、底线价、未知商品、库存、冲动消费、预算裁剪、数值截断、畸形输出、注入检测。
 - `test/game.test.js`：确定性、进货/定价、快捷接待、缺货、过期与房租、破产、视图不泄露隐藏信息、完整深度沟通成交、注入被拦截、摔门走人、轮数上限、AI 故障降级。
 - `test/stt.test.js`：用本地假识别服务验证转发格式（路径、鉴权头、model/language、文件名与类型、音频字节）和出错处理。
+- `test/stream.test.js`：增量 JSON 取值（随机切块 × 中英文与转义、被转义的假字段名）；Claude 流式调用（用假的 SSE 响应验证请求参数、`reply_text` 是 Schema 第一个字段、增量台词与最终解析结果一致、关闭思考、401 映射）；`sayStream` 的事件序列、中途出错时的 `reset` + 降级、非法操作不发任何事件。
 
-测试全部使用离线规则 NPC，不需要网络和 API Key。
+测试全部使用离线规则 NPC 或假的 HTTP 响应，不需要网络和 API Key。
 
-语音的端到端流程用 Playwright 验证过（Chromium 的假麦克风 `--use-fake-device-for-media-stream` + 本地假识别服务）：口令开门 → 开口即深聊 → 空格键说话 → 说「成交」→ 说「下一位」，以及浏览器识别模式下的实时字幕和手机竖屏布局。
+语音的端到端流程用 Playwright 验证过：
+
+- **服务器识别 + 免按键**：Chromium 假麦克风播放一段 WAV（静音 → 1.6 秒「说话」→ 静音）+ 本地假识别服务。VAD 判定开口 → 说话中途字幕 → 停顿后自动提交 → 流式台词 → 第一句在回复结束前开始朗读 → 朗读完自动重新听；连续三轮后说「成交」，再说「下一位」，下一位顾客进门。
+- **浏览器识别 + 免按键**：用脚本模拟 `SpeechRecognition` 和 `speechSynthesis`（无头 Chromium 没有可用的音色），验证同样的流程，以及手机竖屏布局。
+- 早先的按住说话流程：口令开门 → 开口即深聊 → 空格键说话 → 说「成交」→ 说「下一位」。

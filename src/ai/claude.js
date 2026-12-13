@@ -4,11 +4,17 @@
 //   - 柜台实时对话：轻量高速模型 → 默认 claude-haiku-5-5，effort=low 压低首字延迟
 //   - （Phase 3）日结 AI 导演：强推理模型 → claude-opus-5-5
 // 都可以用环境变量覆盖。
+//
+// 两种调用方式：
+//   npcTurn        一次性返回（调试版界面、非流式接口）
+//   npcTurnStream  流式：reply_text 是 Schema 的第一个字段，边生成边把台词推给前端，
+//                  前端边显示边朗读；整段 JSON 生成完后再走 Zod 校验 + 规则引擎
 
 import Anthropic from "@anthropic-ai/sdk";
 import { zodOutputFormat } from "@anthropic-ai/sdk/helpers/zod";
 import { NpcTurnSchema } from "./schema.js";
 import { SYSTEM_PROMPT, buildContextPrompt, buildUserMessage } from "./prompt.js";
+import { createFieldExtractor } from "./stream-json.js";
 
 export class AiUnavailableError extends Error {
   constructor(userMessage, cause) {
@@ -17,55 +23,83 @@ export class AiUnavailableError extends Error {
   }
 }
 
+function mapError(error) {
+  if (error instanceof AiUnavailableError) return error;
+  if (error instanceof Anthropic.AuthenticationError || error instanceof Anthropic.PermissionDeniedError) {
+    return new AiUnavailableError("Claude 凭证无效或无权限", error);
+  } else if (error instanceof Anthropic.RateLimitError) {
+    return new AiUnavailableError("Claude 请求过于频繁，稍后再试", error);
+  } else if (error instanceof Anthropic.BadRequestError) {
+    return new AiUnavailableError(`Claude 请求参数错误：${error.message}`, error);
+  } else if (error instanceof Anthropic.APIConnectionError) {
+    return new AiUnavailableError("连接 Claude 失败（网络或超时）", error);
+  } else if (error instanceof Anthropic.APIError) {
+    return new AiUnavailableError(`Claude 服务异常（${error.status}）`, error);
+  }
+  return new AiUnavailableError("Claude 输出无法解析", error);
+}
+
+function checkResponse(response) {
+  if (response.stop_reason === "refusal") throw new AiUnavailableError("Claude 拒绝了这一轮回复");
+  if (response.stop_reason === "max_tokens") throw new AiUnavailableError("Claude 输出被截断");
+  if (!response.parsed_output) throw new AiUnavailableError("Claude 输出不符合协议");
+  return response.parsed_output;
+}
+
 export function createClaudeProvider({
   model = process.env.DIALOG_MODEL || "claude-haiku-5-5",
   effort = process.env.DIALOG_EFFORT || "low",
+  thinking = process.env.DIALOG_THINKING || "adaptive", // adaptive | off
   timeoutMs = Number(process.env.DIALOG_TIMEOUT_MS) || 20_000,
+  client = null,
 } = {}) {
   // 凭证按 SDK 默认顺序解析：ANTHROPIC_API_KEY → ANTHROPIC_AUTH_TOKEN → `ant auth login` 的登录配置
-  const client = new Anthropic({ timeout: timeoutMs, maxRetries: 1 });
+  client ??= new Anthropic({ timeout: timeoutMs, maxRetries: 1 });
+
+  const request = (ctx) => ({
+    model,
+    max_tokens: 2048, // 给自适应思考 + JSON 留足空间
+    // 默认保持自适应思考：effort=low 时简单的轮次会直接跳过思考。
+    // 追求极致首字延迟时可设 DIALOG_THINKING=off（effort 为 low/medium/high 时可用）
+    ...(thinking === "off" ? { thinking: { type: "disabled" } } : {}),
+    system: [
+      { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
+      { type: "text", text: buildContextPrompt(ctx) },
+    ],
+    messages: [{ role: "user", content: buildUserMessage(ctx) }],
+    output_config: { effort, format: zodOutputFormat(NpcTurnSchema) },
+  });
 
   return {
     name: "claude",
     label: `Claude（${model}）`,
+    streaming: true,
+
     async npcTurn(ctx) {
       let response;
       try {
-        response = await client.messages.parse({
-          model,
-          max_tokens: 2048, // 给自适应思考 + JSON 留足空间
-          system: [
-            { type: "text", text: SYSTEM_PROMPT, cache_control: { type: "ephemeral" } },
-            { type: "text", text: buildContextPrompt(ctx) },
-          ],
-          messages: [{ role: "user", content: buildUserMessage(ctx) }],
-          output_config: { effort, format: zodOutputFormat(NpcTurnSchema) },
-        });
+        response = await client.messages.parse(request(ctx));
       } catch (error) {
-        if (error instanceof Anthropic.AuthenticationError || error instanceof Anthropic.PermissionDeniedError) {
-          throw new AiUnavailableError("Claude 凭证无效或无权限", error);
-        } else if (error instanceof Anthropic.RateLimitError) {
-          throw new AiUnavailableError("Claude 请求过于频繁，稍后再试", error);
-        } else if (error instanceof Anthropic.BadRequestError) {
-          throw new AiUnavailableError(`Claude 请求参数错误：${error.message}`, error);
-        } else if (error instanceof Anthropic.APIConnectionError) {
-          throw new AiUnavailableError("连接 Claude 失败（网络或超时）", error);
-        } else if (error instanceof Anthropic.APIError) {
-          throw new AiUnavailableError(`Claude 服务异常（${error.status}）`, error);
-        }
-        throw new AiUnavailableError("Claude 输出无法解析", error);
+        throw mapError(error);
       }
+      return checkResponse(response);
+    },
 
-      if (response.stop_reason === "refusal") {
-        throw new AiUnavailableError("Claude 拒绝了这一轮回复");
+    /** onReply(delta)：台词每多出几个字就调用一次 */
+    async npcTurnStream(ctx, { onReply } = {}) {
+      const reply = createFieldExtractor("reply_text");
+      let response;
+      try {
+        const stream = client.messages.stream(request(ctx));
+        stream.on("text", (delta) => {
+          const out = reply.push(delta);
+          if (out) onReply?.(out);
+        });
+        response = await stream.finalMessage();
+      } catch (error) {
+        throw mapError(error);
       }
-      if (response.stop_reason === "max_tokens") {
-        throw new AiUnavailableError("Claude 输出被截断");
-      }
-      if (!response.parsed_output) {
-        throw new AiUnavailableError("Claude 输出不符合协议");
-      }
-      return response.parsed_output;
+      return checkResponse(response);
     },
   };
 }

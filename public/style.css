@@ -109,8 +109,22 @@ button { font: inherit; }
 @keyframes ring { from { transform: scale(1); opacity: .9; } to { transform: scale(1.45); opacity: 0; } }
 .mic.processing { background: radial-gradient(circle at 35% 30%, #ffc56b, #e0962c); border-color: #a86a14; box-shadow: 0 5px 0 #a86a14; animation: breathe 1s ease-in-out infinite; }
 @keyframes breathe { 50% { transform: scale(.94); } }
+/* 免按键：一直在听（蓝绿色，缓慢呼吸）；检测到说话时变亮，圈随音量跳 */
+.mic.auto {
+  background: radial-gradient(circle at 35% 30%, #5fd0d6, #2a8e9a); border-color: #1d6670;
+  box-shadow: 0 4px 0 #1d6670, 0 0 0 8px rgba(42, 142, 154, .15);
+}
+.mic.auto .mic-ring { opacity: .9; border-color: rgba(42, 142, 154, .6); animation: ring 2.2s ease-out infinite; }
+.mic.auto.speaking { background: radial-gradient(circle at 35% 30%, #7ee8c2, #2fa877); border-color: #1f7a54; }
+.mic.auto.speaking .mic-ring { animation: none; border-color: rgba(47, 168, 119, .7); }
+.hf-toggle {
+  border: 2px solid #c8ae8a; background: #fffaf0; color: var(--muted); border-radius: 999px;
+  padding: 2px 10px; font-size: 12px; cursor: pointer; white-space: nowrap;
+}
+.hf-toggle.on { border-color: #2a8e9a; color: #1d6670; background: #e6f6f7; font-weight: 700; }
+.caption .lat { float: right; font-size: 12px; color: var(--muted); margin-left: 10px; }
 .mic:disabled { filter: grayscale(.85); opacity: .45; cursor: not-allowed; box-shadow: 0 5px 0 #6b6b6b; }
-.mic-hint { font-size: 12px; line-height: 1.35; color: var(--muted); text-align: center; min-height: 2.7em; }
+.mic-hint { font-size: 12px; line-height: 1.35; color: var(--muted); text-align: center; min-height: 2.7em; margin-top: 4px; }
 .caption {
   margin: -4px 0 8px; padding: 4px 12px; border-radius: 8px; font-size: 15px; color: #1f4e79;
   background: rgba(46, 109, 164, .08); border-left: 4px solid #2e6da4;
@@ -330,6 +344,8 @@ button { font: inherit; }
   .mic-icon { font-size: 24px; }
   .mic-label { display: inline; color: #fff; font-weight: 700; font-size: 17px; letter-spacing: 2px; pointer-events: none; }
   .mic-hint { min-height: 0; }
+  .mic-dock { flex-direction: row; flex-wrap: wrap; justify-content: center; }
+  .hf-toggle { order: 3; }
   .receipt { right: 50%; transform: translateX(50%); bottom: auto; top: 110px; }
   .guard-feed { top: 110px; }
 }

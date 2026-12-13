@@ -3,6 +3,8 @@
 
 import { z } from "zod";
 
+// 注意：reply_text 必须是第一个字段。模型按字段顺序生成，流式接口靠它在 JSON 还没生成完时
+// 就把台词推给前端（见 src/ai/stream-json.js）。
 export const NpcTurnSchema = z.object({
   reply_text: z.string().describe("顾客这一轮说的话，口语化中文，1~3 句，不超过 80 字"),
   emotion: z.enum(["happy", "satisfied", "neutral", "hesitant", "annoyed", "angry", "sad"]),

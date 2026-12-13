@@ -32,6 +32,7 @@ test("把录音按 /audio/transcriptions 的形状转发，并返回识别文本
       fileType: file.type,
       fileName: file.name,
       bytes: Buffer.from(await file.arrayBuffer()),
+      partial: req.headers["x-stt-partial"],
     };
     return { body: { text: " 您好，我看你满头大汗，要不要来瓶水？ " } };
   });
@@ -50,6 +51,7 @@ test("把录音按 /audio/transcriptions 的形状转发，并返回识别文本
   assert.equal(seen.fileName, "speech.webm");
   assert.deepEqual(seen.bytes, audio);
   assert.match(stt.label, /sensevoice @ 127\.0\.0\.1/);
+  assert.equal(seen.partial, undefined);
 });
 
 test("识别服务出错时抛出异常（由服务端转成 502）", async () => {

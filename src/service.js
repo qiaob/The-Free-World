@@ -7,8 +7,9 @@ import * as engine from "./engine/game.js";
 import { mockProvider } from "./ai/mock.js";
 
 export class GameService {
-  constructor({ provider = mockProvider, savePath = null, info = {} } = {}) {
+  constructor({ provider = mockProvider, fallback = mockProvider, savePath = null, info = {} } = {}) {
     this.provider = provider;
+    this.fallback = fallback;
     this.info = info;
     this.savePath = savePath;
     this.state = this.#load() ?? engine.createGame();
@@ -69,6 +70,50 @@ export class GameService {
   close() { return this.#sync((s) => engine.closeShop(s)); }
   nextDay() { return this.#sync((s) => engine.nextDay(s)); }
 
+  /**
+   * 流式版本的一轮深度沟通。emit(event) 会依次收到：
+   *   { type: "start" }                         玩家这句话已经记入对话
+   *   { type: "delta", text }                   顾客台词的新片段（边生成边推）
+   *   { type: "reset", note }                   AI 中途出错：清空已推的台词，改由离线 NPC 重答
+   * 返回 { result, view, timing }；规则错误（比如不在对话中）照常抛出 GameError。
+   */
+  sayStream(text, emit = () => {}) {
+    return this.#run(async () => {
+      const s = this.state;
+      const { injection } = engine.beginPlayerTurn(s, text);
+      emit({ type: "start" });
+      const ctx = engine.buildNpcContext(s, { injection });
+      const t0 = Date.now();
+      let firstTextMs = null;
+      let streamed = "";
+      const onReply = (delta) => {
+        if (firstTextMs === null) firstTextMs = Date.now() - t0;
+        streamed += delta;
+        emit({ type: "delta", text: delta });
+      };
+      let raw;
+      let source = this.provider.name;
+      let sourceNote = null;
+      try {
+        raw = this.provider.npcTurnStream
+          ? await this.provider.npcTurnStream(ctx, { onReply })
+          : await this.provider.npcTurn(ctx);
+        if (!streamed) onReply(raw.reply_text ?? ""); // 不支持流式的提供者：整句推一次
+      } catch (error) {
+        sourceNote = `AI 暂不可用（${error.userMessage ?? error.message}），本轮由离线规则 NPC 代答`;
+        console.warn("[ai] fallback to mock:", error.message, error.cause?.message ?? "");
+        if (streamed) emit({ type: "reset", note: sourceNote });
+        streamed = "";
+        firstTextMs = null;
+        raw = await this.fallback.npcTurnStream(ctx, { onReply });
+        source = "mock-fallback";
+      }
+      const result = engine.applyNpcTurn(s, raw, { injection, source, sourceNote });
+      this.#save();
+      return { result, view: this.view(), timing: { firstTextMs, totalMs: Date.now() - t0 } };
+    });
+  }
+
   /** 深度沟通的一轮：玩家发言 → AI 提案 → 护栏校验 → 引擎执行 */
   say(text) {
     return this.#run(async () => {
@@ -82,7 +127,7 @@ export class GameService {
         raw = await this.provider.npcTurn(ctx);
       } catch (error) {
         // AI 不可用时降级到离线规则 NPC，保证游戏不中断
-        raw = await mockProvider.npcTurn(ctx);
+        raw = await this.fallback.npcTurn(ctx);
         source = "mock-fallback";
         sourceNote = `AI 暂不可用（${error.userMessage ?? error.message}），本轮由离线规则 NPC 代答`;
         console.warn("[ai] fallback to mock:", error.message, error.cause?.message ?? "");

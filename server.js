@@ -18,7 +18,11 @@ const SAVE_PATH = process.env.SAVE_PATH || path.join(here, "saves", "save.json")
 
 const provider = createProvider();
 const stt = createStt();
-const game = new GameService({ provider, savePath: SAVE_PATH, info: { stt: { server: Boolean(stt), label: stt?.label ?? null } } });
+const game = new GameService({
+  provider,
+  savePath: SAVE_PATH,
+  info: { stt: { server: Boolean(stt), label: stt?.label ?? null, partial: Boolean(stt) && process.env.STT_PARTIAL === "1" } },
+});
 const MAX_AUDIO_BYTES = 8 * 1024 * 1024;
 
 const threeDir = path.join(here, "node_modules", "three");
@@ -67,13 +71,13 @@ function readRaw(req, limit, message) {
 }
 
 // 语音识别：前端上传录音（audio/*），服务端转给配置好的 STT 服务
-async function handleStt(req, res) {
+async function handleStt(req, res, partial = false) {
   if (!stt) return send(res, 501, { error: "服务端没有配置语音识别（STT_BASE_URL）" });
   const type = String(req.headers["content-type"] ?? "").split(";")[0].trim();
   if (!AUDIO_TYPES.includes(type)) return send(res, 415, { error: `不支持的音频格式：${type || "未知"}` });
   try {
     const audio = await readRaw(req, MAX_AUDIO_BYTES, "录音太长了，请说短一点");
-    const text = await stt.transcribe(audio, type);
+    const text = await stt.transcribe(audio, type, { partial });
     send(res, 200, { text });
   } catch (error) {
     if (error instanceof TooLargeError) return send(res, 413, { error: error.message });
@@ -118,9 +122,39 @@ function serveStatic(req, res) {
   send(res, 200, fs.readFileSync(file), MIME[path.extname(file)] ?? "application/octet-stream");
 }
 
+// 流式对话：一行一个 JSON（NDJSON）。顾客台词边生成边推，最后一行带上校验后的完整状态。
+//   {"type":"start"} → {"type":"delta","text":"…"}* → ({"type":"reset"} → delta*)? → {"type":"done","result","view","timing"}
+//   出错：{"type":"error","error","view"}
+async function handleSayStream(req, res) {
+  let body;
+  try {
+    body = await readBody(req);
+  } catch (error) {
+    return send(res, error instanceof TooLargeError ? 413 : 400, { error: error.message, view: game.view() });
+  }
+  res.writeHead(200, {
+    "Content-Type": "application/x-ndjson; charset=utf-8",
+    "Cache-Control": "no-store",
+    "X-Accel-Buffering": "no", // 经过反向代理时不要缓冲
+  });
+  res.flushHeaders();
+  const emit = (event) => {
+    if (!res.writableEnded && !res.destroyed) res.write(JSON.stringify(event) + "\n");
+  };
+  try {
+    const out = await game.sayStream(String(body.text ?? ""), emit);
+    emit({ type: "done", ...out });
+  } catch (error) {
+    if (!(error instanceof GameError)) console.error(error);
+    emit({ type: "error", error: error instanceof GameError ? error.message : "服务器内部错误", view: game.view() });
+  }
+  res.end();
+}
+
 const server = http.createServer(async (req, res) => {
-  const { pathname } = new URL(req.url, "http://localhost");
-  if (req.method === "POST" && pathname === "/api/stt") return handleStt(req, res);
+  const { pathname, searchParams } = new URL(req.url, "http://localhost");
+  if (req.method === "POST" && pathname === "/api/stt") return handleStt(req, res, searchParams.get("partial") === "1");
+  if (req.method === "POST" && pathname === "/api/talk/say-stream") return handleSayStream(req, res);
   const handler = routes[`${req.method} ${pathname}`];
   if (!handler) {
     if (req.method === "GET" && !pathname.startsWith("/api/")) return serveStatic(req, res);

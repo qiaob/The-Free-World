@@ -190,10 +190,34 @@ export function mockNpcTurn(ctx) {
   return out;
 }
 
-export const mockProvider = {
-  name: "mock",
-  label: "离线规则 NPC",
-  async npcTurn(ctx) {
-    return mockNpcTurn(ctx);
-  },
-};
+const sleep = (ms) => (ms > 0 ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve());
+
+/**
+ * 离线 NPC 也支持流式：模拟模型的首字延迟和逐字生成，让离线演示和接入 Claude 后的节奏一致。
+ * firstMs / chunkMs 可以用 MOCK_FIRST_MS / MOCK_CHUNK_MS 调整（测试里设为 0）。
+ */
+export function createMockProvider({
+  firstMs = Number(process.env.MOCK_FIRST_MS ?? 350),
+  chunkMs = Number(process.env.MOCK_CHUNK_MS ?? 45),
+} = {}) {
+  return {
+    name: "mock",
+    label: "离线规则 NPC",
+    streaming: true,
+    async npcTurn(ctx) {
+      return mockNpcTurn(ctx);
+    },
+    async npcTurnStream(ctx, { onReply } = {}) {
+      const raw = mockNpcTurn(ctx);
+      await sleep(firstMs);
+      const chars = [...raw.reply_text];
+      for (let i = 0; i < chars.length; i += 2) {
+        onReply?.(chars.slice(i, i + 2).join(""));
+        await sleep(chunkMs);
+      }
+      return raw;
+    },
+  };
+}
+
+export const mockProvider = createMockProvider();

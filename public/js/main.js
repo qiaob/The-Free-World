@@ -3,7 +3,7 @@
 
 import { ShopScene } from "./scene.js";
 import { VoiceInput, voiceSupport } from "./voice.js";
-import { tts } from "./tts.js";
+import { tts, SentenceSplitter } from "./tts.js";
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -41,7 +41,9 @@ let deltaTimer = null;
 let transcriptSeen = 0;
 let modal = null;
 let typing = { key: null, timer: null, full: "", shown: 0 };
-let speakSeq = 0;
+let stream = null; // 正在流式到来的顾客回复 { text, done, splitter }
+let lastTiming = null; // 上一轮：服务端从收到玩家这句话到生成出第一个台词字的时间
+const instantKeys = new Set(); // 已经流式显示过的台词，不再走打字机效果
 
 // ———————————————— 网络 ————————————————
 
@@ -90,6 +92,7 @@ async function applyView(next, ctx) {
   const prev = view;
   view = next;
   if (voiceMode === undefined) pickVoiceMode();
+  voice.setPartial(view.stt?.partial);
 
   scene.setWeather(view.weather.id);
   scene.setTimeOfDay(timeOfDay(view));
@@ -117,6 +120,9 @@ async function applyView(next, ctx) {
     openModal("ledger");
   }
   renderAll();
+  // 对话结束了还在免按键地听：停下
+  if (mic.auto && mic.state === "listening" && !handsFreeActive()) voice.cancel();
+  scheduleArm();
 }
 
 function updateCamera() {
@@ -181,7 +187,7 @@ function handleTalk(prev, ctx) {
       speakAsShopkeeper(turn.text);
     } else {
       customerChar?.setEmotion(turn.emotion);
-      voiceLine(turn.text);
+      if (!ctx.streamed) voiceLine(turn.text); // 流式到来的台词已经边到边读过了
       showDeltas(turn);
       if (turn.notes?.length) addGuardCard(turn.notes);
     }
@@ -192,15 +198,19 @@ function handleTalk(prev, ctx) {
   }
 }
 
-// 顾客开口：浏览器朗读 + 口型；朗读结束（或被玩家打断）时闭嘴
+// 顾客开口（非流式）：浏览器朗读；口型跟着 tts.onChange 走
 function voiceLine(text) {
-  const c = customerChar;
-  if (!c) return;
-  if (!tts.enabled) return c.talk(Math.min(4, 0.8 + text.length * 0.06));
-  const seq = ++speakSeq;
-  c.talk(15);
-  tts.speak(text, view.customer).then(() => seq === speakSeq && c.stopTalking());
+  if (!tts.enabled) return customerChar?.talk(Math.min(4, 0.8 + text.length * 0.06));
+  tts.speak(text, view.customer);
 }
+
+// 朗读开始/结束 → 嘴型；读完了 → 免按键模式下轮到玩家说
+tts.onChange((speaking) => {
+  if (speaking) customerChar?.talk(600);
+  else customerChar?.stopTalking();
+  renderMic();
+  if (!speaking) scheduleArm(250);
+});
 
 function speakAsShopkeeper(text) {
   const label = scene.attachLabel(scene.shopkeeper, "speech");
@@ -220,11 +230,20 @@ function renderOverhead() {
   const t = view.talk;
   if (!t) {
     overhead.el.innerHTML = "";
+    overhead.key = "";
     return;
   }
   const hearts = "❤️".repeat(t.patience) + "🤍".repeat(Math.max(0, t.maxPatience - t.patience));
   const lastNpc = t.transcript.filter((x) => x.speaker === "npc").at(-1);
-  const emo = busy && pendingSay ? "💭" : EMO[lastNpc?.emotion] ?? "🙂";
+  const emo =
+    mic.speaking && t && !t.ended ? "👂" // 玩家在说话：顾客在听
+    : busy && stream?.text ? "💬"
+    : busy && pendingSay ? "💭"
+    : EMO[lastNpc?.emotion] ?? "🙂";
+  // 只在内容变化时重绘：否则频繁更新（实时字幕）会让弹出动画一直重播
+  const key = `${emo}|${t.ended ? "" : hearts}`;
+  if (overhead.key === key) return;
+  overhead.key = key;
   overhead.el.innerHTML = `<div class="deltas" id="ov-deltas"></div><div class="emo">${emo}</div><div class="hearts">${t.ended ? "" : hearts}</div>`;
 }
 
@@ -308,6 +327,11 @@ function setText(html, typeKey = null, plain = "") {
     return;
   }
   clearInterval(typing.timer);
+  if (instantKeys.has(typeKey)) {
+    typing = { key: typeKey, full: plain, shown: plain.length, timer: null };
+    el.innerHTML = esc(plain);
+    return;
+  }
   typing = { key: typeKey, full: plain, shown: 0, timer: null };
   typing.timer = setInterval(() => {
     typing.shown = Math.min(typing.full.length, typing.shown + 1);
@@ -376,12 +400,14 @@ function renderDialog() {
     const t = v.talk;
     const lastNpc = t.transcript.filter((x) => x.speaker === "npc").at(-1);
     plate.innerHTML = customerPlate(c, lastNpc?.emotion);
-    if (busy && pendingSay) {
+    if (busy && pendingSay && stream?.text && !stream.done) {
+      setText(esc(stream.text) + '<span class="cursor">▍</span>');
+    } else if (busy && pendingSay && !stream?.done) {
       setText(`<span class="thinking-dots">${esc(c.name)} 想了想<span>.</span><span>.</span><span>.</span></span>`);
     } else if (lastNpc) {
       setText("", `npc-${c.uid}-${t.transcript.length}`, lastNpc.text);
     } else {
-      setText(`<span class="hint">（Ta 看着你，等你开口。按住 🎙️ 或空格键说话，松开发送。说到心坎上能恢复耐心；每轮都会消耗耐心，最多聊 ${t.maxRounds} 轮。）</span>`);
+      setText(`<span class="hint">（Ta 看着你，等你开口。${handsFreeActive() ? "直接说话就行，停顿一下会自动发送" : "按住 🎙️ 或空格键说话，松开发送"}。说到心坎上能恢复耐心；每轮都会消耗耐心，最多聊 ${t.maxRounds} 轮。）</span>`);
     }
 
     if (t.ended) {
@@ -440,6 +466,7 @@ function renderReceipt() {
 // ———————————————— 弹窗 ————————————————
 
 function openModal(kind, opts = {}) {
+  if (mic.auto && mic.state === "listening") voice.cancel();
   modal = { kind, ...opts };
   $("modal").hidden = false;
   if (kind === "stock") scene.setCameraMode("shelves");
@@ -450,6 +477,7 @@ function closeModal() {
   modal = null;
   $("modal").hidden = true;
   if (view) updateCamera();
+  scheduleArm();
 }
 
 function renderModal() {
@@ -524,11 +552,13 @@ function renderModal() {
       <div class="menu-list">
         ${choice({ label: "🌐 浏览器识别", sub: support.browser ? "Chrome / Edge 自带，边说边出字幕（音频由浏览器交给其厂商的语音服务识别）" : "当前浏览器不支持", action: "voice-mode", data: { mode: "browser" }, cls: voiceMode === "browser" ? "primary" : "", disabled: !availableModes().browser })}
         ${choice({ label: "🖥️ 服务器识别", sub: v.stt?.server ? `录音上传到本游戏服务器 → ${esc(v.stt.label)}` : "服务端未配置 STT_BASE_URL", action: "voice-mode", data: { mode: "server" }, cls: voiceMode === "server" ? "primary" : "", disabled: !availableModes().server })}
+        ${choice({ label: handsFree ? "🎧 免按键对话：开" : "🎧 免按键对话：关", sub: "深度沟通时一直在听，说完停顿自动发送；顾客说话时暂停收音，按住 🎙️ 可插话", action: "toggle-hands-free", disabled: !voiceMode })}
         ${choice({ label: tts.enabled ? "🔊 顾客朗读：开" : "🔇 顾客朗读：关", sub: tts.supported ? "用浏览器语音读出顾客的台词" : "当前浏览器不支持", action: "toggle-tts", disabled: !tts.supported })}
       </div>
       <h3>怎么玩</h3>
       <ul>
         <li>🎙️ <b>按住麦克风（或空格键）说话，松开发送</b>；轻点一下则进入免按住模式，再点一下发送；Esc 取消。</li>
+        <li>🎧 深度沟通时默认<b>免按键</b>：直接说，停顿一下自动发送；顾客边想边说、边说边读，读完又轮到你。</li>
         <li>早上看街区消息备货，点货架或说「进货」调整库存和标价，说「开门营业」开张。</li>
         <li>客人进门会露出状态（满头大汗、黑眼圈……）。普通客人一键接待；有故事的客人直接开口和 Ta 聊。</li>
         <li>聊天时说中心事，Ta 会连带多买、记住你；说废话或冒犯，耐心归零就摔门走人。看到报价说「成交」即可。</li>
@@ -596,6 +626,10 @@ function runAction(a, data = {}) {
       renderTtsToggle();
       if (modal) renderModal();
       return toast(tts.enabled ? "🔊 顾客台词朗读已打开" : "🔇 顾客台词朗读已关闭");
+    case "toggle-hands-free":
+      setHandsFree(!handsFree);
+      if (modal) renderModal();
+      return;
     case "voice-mode":
       localStorage.setItem("voiceMode", data.mode);
       pickVoiceMode();
@@ -607,9 +641,11 @@ function runAction(a, data = {}) {
 document.addEventListener("submit", (e) => {
   if (e.target.id !== "say-form") return;
   e.preventDefault();
+  if (mic.state !== "idle") voice.cancel();
   sendSay($("say-input").value.trim());
 });
 
+// 说一句话：流式接口，顾客的台词边生成边显示、边按句朗读；最后一行带回校验后的完整状态
 async function sendSay(text) {
   if (!text || busy || !view.talk || view.talk.ended) return;
   const input = $("say-input");
@@ -617,7 +653,67 @@ async function sendSay(text) {
   pendingSay = text;
   speakAsShopkeeper(text);
   transcriptSeen += 1; // 玩家这句已经演过了
-  await act("/api/talk/say", { text });
+  tts.stop();
+  const customer = view.customer;
+  stream = { text: "", done: false, splitter: new SentenceSplitter((sentence) => tts.enqueue(sentence, customer)) };
+  busy = true;
+  renderAll();
+  try {
+    const res = await fetch("/api/talk/say-stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (!res.ok || !res.body) {
+      const data = await res.json().catch(() => ({}));
+      throw Object.assign(new Error(data.error || "请求失败"), { view: data.view });
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (line) await onStreamEvent(JSON.parse(line));
+      }
+    }
+  } catch (e) {
+    toast(e.message);
+    if (e.view) await applyView(e.view, {});
+  } finally {
+    busy = false;
+    pendingSay = null;
+    stream = null;
+    renderAll();
+    scheduleArm();
+  }
+}
+
+async function onStreamEvent(e) {
+  if (e.type === "delta") {
+    stream.text += e.text;
+    stream.splitter.push(e.text);
+    if (!tts.enabled) customerChar?.talk(0.5);
+    renderOverhead();
+    if (!stream.done) setText(esc(stream.text) + '<span class="cursor">▍</span>');
+  } else if (e.type === "reset") {
+    stream.text = "";
+    stream.splitter.reset();
+    tts.stop();
+  } else if (e.type === "done") {
+    stream.splitter.flush();
+    stream.done = true;
+    lastTiming = e.timing;
+    instantKeys.add(`npc-${e.view.customer?.uid}-${e.view.talk?.transcript.length}`);
+    await applyView(e.view, { action: "/api/talk/say", result: e.result, streamed: true });
+  } else if (e.type === "error") {
+    throw Object.assign(new Error(e.error), { view: e.view });
+  }
 }
 
 // ———————————————— 语音输入（核心交互） ————————————————
@@ -629,29 +725,48 @@ async function sendSay(text) {
 const support = voiceSupport();
 const coarsePointer = matchMedia("(pointer: coarse)").matches;
 let voiceMode; // undefined = 还没选；null = 不可用
-const mic = { state: "idle", text: "", latched: false, holding: false, downAt: 0, spaceHeld: false, bubble: null };
+const mic = { state: "idle", text: "", latched: false, holding: false, auto: false, speaking: false, downAt: 0, spaceHeld: false, bubble: null };
+let handsFree = localStorage.getItem("handsFree") !== "off"; // 深度沟通时免按键（默认开）
+let armTimer = null;
+let autoErrors = 0;
+let lastNod = 0;
+let nodChars = 0;
 
 const voice = new VoiceInput({
   lang: "zh-CN",
   onState(s) {
     mic.state = s;
     if (s === "idle") {
-      mic.latched = mic.holding = false;
+      mic.latched = mic.holding = mic.speaking = false;
       mic.bubble?.remove();
       mic.bubble = null;
-    } else if (s === "processing" && mic.bubble) {
-      mic.bubble.el.textContent = mic.text || "……";
+      renderOverhead();
+    } else if (s === "processing") {
+      showListeningBubble();
     }
     renderMic();
     renderCaption();
   },
   onInterim(text) {
     mic.text = text;
-    if (mic.bubble) mic.bubble.el.textContent = text || "……";
+    showListeningBubble();
+    backchannel(text.length);
     renderCaption();
   },
-  onFinal: (text) => handleUtterance(text),
-  onError: (msg) => toast(msg),
+  onSpeech(active) {
+    mic.speaking = active;
+    if (active) {
+      showListeningBubble();
+      backchannel(0, true);
+    }
+    renderOverhead();
+    renderMic();
+  },
+  onFinal: (text, { auto }) => handleUtterance(text, { auto }),
+  onError(msg) {
+    toast(msg);
+    if (mic.auto && ++autoErrors >= 2) setHandsFree(false); // 免按键连续出错：停下，免得反复报错
+  },
   onLevel(lvl) {
     $("mic").style.setProperty("--lvl", lvl.toFixed(3));
     if (lvl > 0.12) scene.shopkeeper.talk(0.15);
@@ -692,6 +807,7 @@ function voiceContext() {
   if (!t) return { ok: true, hint: v.energy > 0 ? `按住说话，直接和 ${v.customer.name} 聊` : "说「标准接待」或「抹零」" };
   if (t.ended) return { ok: true, hint: v.queueLeft > 0 ? "说「下一位」" : "说「送客」" };
   if (t.lastCall) return { ok: true, hint: "说「成交」或「送客」" };
+  if (handsFreeActive()) return { ok: true, hint: t.offer ? "直接说 · 说「成交」就成交" : "直接说话，停顿后自动发送" };
   return { ok: true, hint: t.offer ? "按住说话 · 说「成交」就成交" : "按住说话，松开发送" };
 }
 
@@ -710,9 +826,13 @@ const VOICE_COMMANDS = [
   { when: (v) => v.talk?.ended, re: /下一位|下一个|送客|再见|慢走|拜拜/, run: () => runAction("dismiss") },
 ];
 
-async function handleUtterance(raw) {
+async function handleUtterance(raw, { auto = false } = {}) {
   const text = raw.trim().slice(0, 200);
-  if (!text) return toast("🎙️ 没听清，再说一次？");
+  if (!text) {
+    if (auto) return scheduleArm(); // 免按键：没听到内容就接着听
+    return toast("🎙️ 没听清，再说一次？");
+  }
+  autoErrors = 0;
   const norm = text.replace(/[\s，。！？、,.!?~～…]/g, "");
   const cmd = VOICE_COMMANDS.find((c) => c.when(view) && c.re.test(norm));
   if (cmd) {
@@ -721,6 +841,7 @@ async function handleUtterance(raw) {
   }
   const t = view.talk;
   if (t && !t.ended && !t.lastCall) return sendSay(text);
+  if (auto) return scheduleArm(); // 免按键时没对上口令的话（可能是自言自语/环境声）：忽略，接着听
   if (view.customer && !t && view.energy > 0) {
     // 顾客刚进门：开口就是深度沟通
     pendingSay = text;
@@ -732,33 +853,88 @@ async function handleUtterance(raw) {
   toast(`🎙️ 「${text}」—— ${voiceContext().hint || "现在不需要说话"}`);
 }
 
-function beginListening(viaPointer) {
+/** kind: pointer（按住麦克风）| key（按住空格）| auto（免按键，VAD 判断说完） */
+function beginListening(kind) {
   if (mic.state !== "idle" || $("mic").disabled) return;
+  clearTimeout(armTimer);
   tts.stop(); // 玩家开口：顾客立刻停下（barge-in）
-  speakSeq++;
   customerChar?.stopTalking();
   mic.text = "";
   mic.latched = false;
-  mic.holding = viaPointer;
+  mic.holding = kind === "pointer";
+  mic.auto = kind === "auto";
   mic.downAt = performance.now();
-  mic.bubble = scene.attachLabel(scene.shopkeeper, "speech listening");
-  mic.bubble.el.textContent = "……";
-  voice.start();
+  nodChars = 0;
+  if (!mic.auto) showListeningBubble();
+  voice.start({ auto: mic.auto });
+}
+
+function showListeningBubble() {
+  if (!mic.bubble) mic.bubble = scene.attachLabel(scene.shopkeeper, "speech listening");
+  mic.bubble.el.textContent = mic.text || "……";
+}
+
+// 玩家说话时顾客的反应：时不时点点头，让对话有「在听」的感觉
+function backchannel(chars, start = false) {
+  if (!view?.talk || view.talk.ended || !customerChar) return;
+  const now = performance.now();
+  if ((start || chars - nodChars >= 6) && now - lastNod > 1400) {
+    customerChar.nod();
+    lastNod = now;
+    nodChars = chars;
+  }
+}
+
+// —— 免按键对话：顾客说完 → 自动开始听 → 停顿 → 自动发送 → 顾客边想边说 → …… ——
+// 对话中一直开着；对话结束（成交/离开）后也继续听，直到说「下一位」送走顾客
+function handsFreeActive() {
+  return handsFree && Boolean(voiceMode) && Boolean(view?.talk) && !modal && !arriving;
+}
+
+function scheduleArm(delay = 350) {
+  clearTimeout(armTimer);
+  armTimer = setTimeout(() => {
+    if (!handsFreeActive() || busy || mic.state !== "idle" || tts.speaking) return;
+    beginListening("auto");
+  }, delay);
+}
+
+function setHandsFree(on) {
+  handsFree = on;
+  localStorage.setItem("handsFree", on ? "on" : "off");
+  if (!on && mic.auto && mic.state === "listening") voice.cancel();
+  toast(on ? "🎧 免按键对话已打开：直接说，停顿后自动发送" : "🎧 免按键对话已关闭：按住 🎙️ 说话");
+  renderAll();
+  scheduleArm();
 }
 
 function renderMic() {
   const btn = $("mic");
   const reason = micUnavailableReason();
   const ctx = voiceContext();
-  btn.classList.toggle("listening", mic.state === "listening");
+  const listening = mic.state === "listening";
+  btn.classList.toggle("listening", listening && !mic.auto);
+  btn.classList.toggle("auto", listening && mic.auto);
+  btn.classList.toggle("speaking", listening && mic.speaking);
   btn.classList.toggle("processing", mic.state === "processing");
   btn.classList.toggle("latched", mic.latched);
   btn.disabled = mic.state === "idle" && (Boolean(reason) || !ctx.ok || busy);
-  $("mic-label").textContent = mic.state === "listening" ? (mic.latched ? "点一下 发送" : "松开 发送") : mic.state === "processing" ? "识别中…" : "按住 说话";
-  $("mic-hint").textContent =
-    mic.state === "listening" ? (mic.latched ? "正在听…再点一下发送" : coarsePointer ? "松开发送" : "松开发送 · Esc 取消")
+  const customerSpeaking = tts.speaking && view?.talk && !view.talk.ended;
+  $("mic-label").textContent =
+    listening && mic.auto ? (mic.speaking ? "在听…" : "直接说话")
+    : listening ? (mic.latched ? "点一下 发送" : "松开 发送")
     : mic.state === "processing" ? "识别中…"
-    : reason ?? (busy ? "" : ctx.hint);
+    : customerSpeaking ? "按住 插话"
+    : "按住 说话";
+  $("mic-hint").textContent =
+    listening && mic.auto ? (mic.speaking ? "在听…停顿一下就发送" : view?.talk?.ended || view?.talk?.lastCall ? `🎧 ${voiceContext().hint}` : "🎧 直接说话 · 点一下改为按住说")
+    : listening ? (mic.latched ? "正在听…再点一下发送" : coarsePointer ? "松开发送" : "松开发送 · Esc 取消")
+    : mic.state === "processing" ? "识别中…"
+    : reason ?? (busy ? (stream?.text ? "Ta 正在回答…" : "Ta 在想…") : customerSpeaking ? "Ta 在说话…按住可以插话" : ctx.hint);
+  const hf = $("hf-toggle");
+  hf.hidden = !voiceMode;
+  hf.classList.toggle("on", handsFree);
+  hf.textContent = `🎧 免按键 ${handsFree ? "开" : "关"}`;
 }
 
 function renderCaption() {
@@ -767,7 +943,12 @@ function renderCaption() {
   let html = "";
   if (mic.state === "listening") html = `🎙️ ${mic.text ? esc(mic.text) : '<span class="hint">正在听……</span>'}<span class="cursor">▍</span>`;
   else if (mic.state === "processing") html = `🎙️ ${esc(mic.text)}<span class="hint"> 识别中…</span>`;
-  else if (said && (view?.talk || pendingSay)) html = `<b>你</b>「${esc(said)}」`;
+  else if (said && (view?.talk || pendingSay)) {
+    html = `<b>你</b>「${esc(said)}」`;
+    if (lastTiming?.firstTextMs != null && !pendingSay) {
+      html += `<span class="lat" title="服务器从收到你这句话到生成出回复第一个字用了多久（不含语音识别）">⚡ ${(lastTiming.firstTextMs / 1000).toFixed(2)}s</span>`;
+    }
+  }
   el.innerHTML = html;
   el.hidden = !html;
   el.classList.toggle("live", mic.state !== "idle");
@@ -778,8 +959,12 @@ micBtn.addEventListener("pointerdown", (e) => {
   if (micBtn.disabled || e.button > 0) return;
   e.preventDefault();
   if (mic.state === "listening" && mic.latched) return voice.stop(); // 免按住模式：再点一下发送
+  if (mic.state === "listening" && mic.auto) {
+    if (mic.text || mic.speaking) return voice.stop(); // 免按键：点一下立即发送，不等停顿
+    voice.cancel(); // 还没开口：改成按住说话
+  }
   micBtn.setPointerCapture?.(e.pointerId);
-  beginListening(true);
+  beginListening("pointer");
 });
 const releaseMic = () => {
   if (mic.state !== "listening" || !mic.holding) return;
@@ -798,15 +983,21 @@ const isTypingTarget = (el) => el?.closest?.("input, textarea, [contenteditable]
 
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
+    if (mic.state !== "idle" && mic.auto) return setHandsFree(false);
     if (mic.state !== "idle") return voice.cancel();
     if (modal) closeModal();
     return;
   }
   if (e.code === "Space" && !isTypingTarget(e.target)) {
     e.preventDefault();
-    if (e.repeat || mic.state !== "idle") return;
+    if (e.repeat) return;
+    if (mic.state === "listening" && mic.auto) {
+      if (mic.text || mic.speaking) return voice.stop();
+      voice.cancel();
+    }
+    if (mic.state !== "idle") return;
     mic.spaceHeld = true;
-    beginListening(false);
+    beginListening("key");
   }
 });
 document.addEventListener("keyup", (e) => {
